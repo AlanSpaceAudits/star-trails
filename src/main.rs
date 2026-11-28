@@ -79,7 +79,7 @@ fn cli(a: &[String]) -> Result<(), String> {
             }
             eprintln!("time {:.1} s", t0.elapsed().as_secs_f64());
         }
-        "gui" => return app::run(a.get(1).map(PathBuf::from), None),
+        "gui" => return app::run(a.get(1).map(PathBuf::from)),
         "-h" | "--help" | "help" => println!("{USAGE}"),
         o => return Err(format!("unknown command '{o}'\n\n{USAGE}")),
     }
@@ -89,7 +89,7 @@ fn cli(a: &[String]) -> Result<(), String> {
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     if a.is_empty() {
-        if let Err(e) = app::run(None, None) {
+        if let Err(e) = app::run(None) {
             eprintln!("window: {e}");
             std::process::exit(1);
         }

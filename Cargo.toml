@@ -19,3 +19,6 @@ opt-level = 3
 
 [profile.dev]
 opt-level = 2
+
+[dev-dependencies]
+egui_kittest = { version = "0.37", features = ["wgpu", "eframe"] }

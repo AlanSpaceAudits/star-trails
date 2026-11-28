@@ -1,2 +1,457 @@
+//! The Star Trails window.
+
+use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
+use egui_plot::{Bar, BarChart, Legend, Plot};
+use star_trails::imgproc::shrink;
+use star_trails::pipeline::{analyze, Analysis, Kind, Opts};
 use std::path::PathBuf;
-pub fn run(_i: Option<PathBuf>, _s: Option<PathBuf>) -> Result<(), String> { Err("todo".into()) }
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+
+const GOLD: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x20);
+const BLUE: Color32 = Color32::from_rgb(0x4f, 0x8f, 0xd6);
+const RED: Color32 = Color32::from_rgb(0xd0, 0x50, 0x6a);
+const GREY: Color32 = Color32::from_gray(150);
+/// Largest texture side shown in the window.
+const TEX_PX: usize = 2048;
+
+pub fn run(input: Option<PathBuf>) -> Result<(), String> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 900.0]).with_min_inner_size([900.0, 600.0]).with_title("Star Trails"),
+        ..Default::default()
+    };
+    eframe::run_native("Star Trails", opts, Box::new(move |cc| {
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        let mut a = App::default();
+        if let Some(p) = input {
+            a.input = p.display().to_string();
+        }
+        Ok(Box::new(a))
+    }))
+    .map_err(|e| e.to_string())
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab { Input, Pano, Cel, Resid, Slopes, Numbers }
+
+const TABS: [(Tab, &str); 6] = [
+    (Tab::Input, "Input + circles"),
+    (Tab::Pano, "360 frame"),
+    (Tab::Cel, "Declination layout"),
+    (Tab::Resid, "Residuals"),
+    (Tab::Slopes, "Slope histograms"),
+    (Tab::Numbers, "Numbers"),
+];
+
+enum Msg {
+    Progress(String, f32),
+    Done(Arc<Analysis>),
+    Log(String),
+    Err(String),
+}
+
+#[derive(Default)]
+struct Tex {
+    input: Option<TextureHandle>,
+    pano: Option<TextureHandle>,
+    pano_c: Option<TextureHandle>,
+    cel: Option<TextureHandle>,
+    cel_c: Option<TextureHandle>,
+}
+
+struct App {
+    input: String,
+    kind: Option<Kind>,
+    lat: String,
+    size: String,
+    step: String,
+    fov: String,
+    center: String,
+    credit: String,
+    out: String,
+    log: String,
+    progress: Option<(String, f32)>,
+    rx: Option<Receiver<Msg>>,
+    tx: Option<Sender<Msg>>,
+    busy: bool,
+    result: Option<Arc<Analysis>>,
+    tex: Tex,
+    tab: Tab,
+    circles: bool,
+    picker: Option<Receiver<(u8, PathBuf)>>,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        App {
+            input: String::new(),
+            kind: None,
+            lat: String::new(),
+            size: "3200x1600".into(),
+            step: "5".into(),
+            fov: String::new(),
+            center: String::new(),
+            credit: String::new(),
+            out: String::new(),
+            log: String::new(),
+            progress: None,
+            rx: None,
+            tx: None,
+            busy: false,
+            result: None,
+            tex: Tex::default(),
+            tab: Tab::Input,
+            circles: true,
+            picker: None,
+        }
+    }
+}
+
+fn num(s: &str, what: &str) -> Result<Option<f64>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    s.parse::<f64>().map(Some).map_err(|_| format!("{what}: '{s}' is not a number"))
+}
+
+fn pair(s: &str, sep: char, what: &str) -> Result<Option<(f64, f64)>, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let (a, b) = s.split_once(sep).ok_or(format!("{what}: two numbers separated by '{sep}'"))?;
+    Ok(Some((num(a, what)?.ok_or(what)?, num(b, what)?.ok_or(what)?)))
+}
+
+fn texture(ctx: &egui::Context, name: &str, img: &image::RgbImage) -> TextureHandle {
+    let f = (img.width() as usize).max(img.height() as usize).div_ceil(TEX_PX).max(1);
+    let s = shrink(img, f);
+    let ci = ColorImage::from_rgb([s.width() as usize, s.height() as usize], s.as_raw());
+    ctx.load_texture(name, ci, TextureOptions::LINEAR)
+}
+
+/// Image scaled to fit the space left, aspect kept.
+fn show_image(ui: &mut egui::Ui, t: &TextureHandle) {
+    let [w, h] = t.size();
+    let av = ui.available_size();
+    let s = (av.x / w as f32).min(av.y / h as f32).max(0.01);
+    ui.centered_and_justified(|ui| ui.image((t.id(), egui::vec2(w as f32 * s, h as f32 * s))));
+}
+
+impl App {
+    fn opts(&self) -> Result<Opts, String> {
+        let size = pair(&self.size.to_ascii_lowercase(), 'x', "size")?.unwrap_or((3200.0, 1600.0));
+        if size.0 < 16.0 || size.1 < 16.0 {
+            return Err("size: at least 16x16".into());
+        }
+        Ok(Opts {
+            kind: self.kind,
+            lat: num(&self.lat, "latitude")?,
+            size: (size.0 as usize, size.1 as usize),
+            step: self.step.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("step: a whole number from 1")?,
+            fov: num(&self.fov, "field of view")?,
+            center: pair(&self.center, ',', "centre")?,
+            credit: self.credit.clone(),
+        })
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let o = match self.opts() {
+            Ok(o) => o,
+            Err(e) => {
+                self.log += &format!("Stopped: {e}\n");
+                return;
+            }
+        };
+        if self.input.trim().is_empty() {
+            self.log += "Pick a folder of frames, an image or a video first.\n";
+            return;
+        }
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.tx = Some(tx.clone());
+        self.busy = true;
+        self.result = None;
+        self.tex = Tex::default();
+        self.log += &format!("Run: {}\n", self.input);
+        let path = PathBuf::from(self.input.trim());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let send = |m: Msg| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let r = analyze(&path, &o, &|m, f| {
+                let _ = tx.send(Msg::Progress(m.to_string(), f));
+                ctx.request_repaint();
+            });
+            match r {
+                Ok(a) => send(Msg::Done(Arc::new(a))),
+                Err(e) => send(Msg::Err(e)),
+            }
+        });
+    }
+
+    fn export(&mut self) {
+        let Some(a) = self.result.clone() else { return };
+        let Some(tx) = self.tx.clone() else { return };
+        let out = self.out.trim().to_string();
+        std::thread::spawn(move || {
+            let dir = if out.is_empty() { rfd::FileDialog::new().pick_folder() } else { Some(PathBuf::from(out)) };
+            let Some(dir) = dir else { return };
+            let m = match a.write(&dir) {
+                Ok(v) => v.iter().map(|p| format!("saved {}\n", p.display())).collect(),
+                Err(e) => format!("Stopped: {e}\n"),
+            };
+            let _ = tx.send(Msg::Log(m));
+        });
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.rx else { return };
+        let mut done = false;
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                Msg::Progress(s, f) => self.progress = Some((s, f)),
+                Msg::Log(s) => self.log += &s,
+                Msg::Err(e) => {
+                    self.log += &format!("Stopped: {e}\n");
+                    done = true;
+                }
+                Msg::Done(a) => {
+                    self.log += &a.lines().join("\n");
+                    self.log += "\n";
+                    self.tex = Tex {
+                        input: Some(texture(ctx, "input", &a.input_circles)),
+                        pano: Some(texture(ctx, "pano", &a.pano)),
+                        pano_c: Some(texture(ctx, "pano_c", &a.pano_circles)),
+                        cel: Some(texture(ctx, "cel", &a.cel)),
+                        cel_c: Some(texture(ctx, "cel_c", &a.cel_circles)),
+                    };
+                    self.result = Some(a);
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.progress = None;
+            self.busy = false;
+        }
+    }
+
+    fn pick(&mut self, what: u8) {
+        if self.picker.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.picker = Some(rx);
+        std::thread::spawn(move || {
+            let d = rfd::FileDialog::new();
+            let p = match what {
+                0 => d
+                    .add_filter("Images and videos", &["png", "jpg", "jpeg", "tif", "tiff", "mp4", "mov", "mkv", "avi", "webm", "m4v", "mts", "m2ts", "wmv", "mpg"])
+                    .add_filter("All files", &["*"])
+                    .pick_file(),
+                _ => d.pick_folder(),
+            };
+            if let Some(p) = p {
+                let _ = tx.send((what, p));
+            }
+        });
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Star Trails");
+        ui.label(RichText::new("Footage: a folder of frames, one image, or a video. Drop it on the window or pick it.").color(GREY));
+        ui.add_space(6.0);
+        let field = |ui: &mut egui::Ui, l: &str, v: &mut String, hint: &str| {
+            let r = ui.label(l);
+            ui.add(egui::TextEdit::singleline(v).hint_text(hint).desired_width(260.0)).labelled_by(r.id);
+            ui.end_row();
+        };
+        egui::Grid::new("controls").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+            field(ui, "Input", &mut self.input, "folder, image or video");
+            ui.label("");
+            ui.horizontal(|ui| {
+                if ui.button("Folder of frames...").clicked() {
+                    self.pick(1);
+                }
+                if ui.button("File...").clicked() {
+                    self.pick(0);
+                }
+            });
+            ui.end_row();
+            let r = ui.label("Kind");
+            egui::ComboBox::from_id_salt("kind")
+                .selected_text(self.kind.map_or("auto", |k| k.name()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.kind, None, "auto");
+                    ui.selectable_value(&mut self.kind, Some(Kind::Fisheye), "fisheye (fulldome)");
+                    ui.selectable_value(&mut self.kind, Some(Kind::Equirect), "equirect (360)");
+                    ui.selectable_value(&mut self.kind, Some(Kind::Photo), "photo (one stacked image)");
+                })
+                .response
+                .labelled_by(r.id);
+            ui.end_row();
+            field(ui, "Latitude (deg)", &mut self.lat, "south negative; blank: lens axis is the zenith");
+            field(ui, "Output size", &mut self.size, "W x H");
+            field(ui, "Pair step (frames)", &mut self.step, "5");
+            field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
+            field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");
+            let r = ui.label("Footage credit");
+            ui.add(egui::TextEdit::multiline(&mut self.credit).desired_rows(2).desired_width(260.0)).labelled_by(r.id);
+            ui.end_row();
+            field(ui, "Export folder", &mut self.out, "blank: ask");
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let busy = self.busy;
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new("Run").strong())).clicked() {
+                self.start(ui.ctx());
+            }
+            if ui.add_enabled(self.result.is_some() && !busy, egui::Button::new("Export")).clicked() {
+                self.export();
+            }
+        });
+        if let Some((m, f)) = &self.progress {
+            ui.add(egui::ProgressBar::new(*f).text(m.as_str()).animate(true));
+        }
+        ui.separator();
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut self.log.as_str()).font(egui::FontId::monospace(12.0)).desired_width(f32::INFINITY));
+        });
+    }
+
+    fn hist(&self, ui: &mut egui::Ui) {
+        let Some(a) = &self.result else { return };
+        let tot: usize = a.resid_hist.iter().sum::<usize>().max(1);
+        let bars: Vec<Bar> = a.resid_hist.iter().enumerate().map(|(i, &c)| Bar::new(i as f64 + 0.5, c as f64 / tot as f64).width(0.9)).collect();
+        ui.label(format!("Residual of each pair ({}); values above 40 are in the last bin.", a.resid_unit));
+        Plot::new("resid").x_axis_label(format!("residual ({})", a.resid_unit)).y_axis_label("share of pairs").legend(Legend::default()).show(ui, |p| {
+            p.bar_chart(BarChart::new("residual", bars).color(BLUE));
+        });
+    }
+
+    fn slopes(&self, ui: &mut egui::Ui) {
+        let Some(a) = &self.result else { return };
+        let s = &a.slope;
+        ui.label(format!(
+            "Slope of the trails in the declination layout (degrees of declination per degree of hour angle). Medians: real {:.4}, fixed sky {:.4}, drift {:.2} sky {:.4}.",
+            s.real.median, s.fixed.median, s.drift_rate, s.drift.median
+        ));
+        let series = [("real trails", GOLD, &s.real.hist, 0.0), ("fixed sky", BLUE, &s.fixed.hist, 1.0), ("drift 0.25", RED, &s.drift.hist, 2.0)];
+        Plot::new("slopes").x_axis_label("slope").y_axis_label("share of pixels").legend(Legend::default()).show(ui, |p| {
+            for (name, col, h, k) in series {
+                let tot: usize = h.iter().sum::<usize>().max(1);
+                let bars: Vec<Bar> = h.iter().enumerate().map(|(i, &c)| Bar::new(i as f64 * 0.02 + 0.0035 + k * 0.0065, c as f64 / tot as f64).width(0.0062)).collect();
+                p.bar_chart(BarChart::new(name, bars).color(col));
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        if let Some(rx) = &self.picker {
+            match rx.try_recv() {
+                Ok((_, p)) => {
+                    self.input = p.display().to_string();
+                    self.picker = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.picker = None,
+                Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            }
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if let Some(p) = dropped.first() {
+            self.input = p.display().to_string();
+        }
+        egui::Panel::left("controls").resizable(true).default_size(430.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            self.controls(ui);
+        });
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (t, l) in TABS {
+                    ui.selectable_value(&mut self.tab, t, l);
+                }
+                if matches!(self.tab, Tab::Pano | Tab::Cel) {
+                    ui.separator();
+                    ui.checkbox(&mut self.circles, "circles of fixed declination");
+                }
+            });
+            ui.separator();
+            if self.result.is_none() {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new(if self.busy { "Working..." } else { "Drop a folder of frames, an image or a video here, then press Run." }).size(18.0).color(GREY));
+                });
+                return;
+            }
+            let t = &self.tex;
+            match self.tab {
+                Tab::Input => {
+                    if let Some(x) = &t.input { show_image(ui, x) }
+                }
+                Tab::Pano => {
+                    if let Some(x) = if self.circles { &t.pano_c } else { &t.pano } { show_image(ui, x) }
+                }
+                Tab::Cel => {
+                    if let Some(x) = if self.circles { &t.cel_c } else { &t.cel } { show_image(ui, x) }
+                }
+                Tab::Resid => self.hist(ui),
+                Tab::Slopes => self.slopes(ui),
+                Tab::Numbers => {
+                    let text = self.result.as_ref().map(|a| a.lines().join("\n")).unwrap_or_default();
+                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut text.as_str()).font(egui::FontId::monospace(14.0)).desired_width(f32::INFINITY));
+                    });
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Offscreen screenshots of three tabs (wgpu, no window):
+    /// STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<dir> cargo test --release screenshots -- --ignored
+    #[test]
+    #[ignore]
+    fn screenshots() {
+        let input = std::env::var("STAR_TRAILS_INPUT").expect("set STAR_TRAILS_INPUT");
+        let dir = PathBuf::from(std::env::var("STAR_TRAILS_SHOTS").expect("set STAR_TRAILS_SHOTS"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1500.0, 900.0)).wgpu().build_eframe(|cc| {
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
+            App {
+                input,
+                lat: std::env::var("STAR_TRAILS_LAT").unwrap_or_default(),
+                size: "1600x800".into(),
+                credit: std::env::var("STAR_TRAILS_CREDIT").unwrap_or_default(),
+                ..App::default()
+            }
+        });
+        h.step();
+        let ctx = h.ctx.clone();
+        h.state_mut().start(&ctx);
+        while h.state().busy {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            h.step();
+        }
+        assert!(h.state().result.is_some(), "{}", h.state().log);
+        for (tab, name) in [(Tab::Input, "gui_input_circles.png"), (Tab::Cel, "gui_declination_layout.png"), (Tab::Slopes, "gui_slope_histograms.png")] {
+            h.state_mut().tab = tab;
+            h.step();
+            h.step();
+            h.render().unwrap().save(dir.join(name)).unwrap();
+        }
+    }
+}
