@@ -1,0 +1,21 @@
+[package]
+name = "star-trails"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Fits star-trail footage to one fixed rotation pole and tests whether the stars keep their separations"
+
+[dependencies]
+eframe = "0.37"
+egui_plot = "0.38"
+rfd = "0.17"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+
+[profile.dev]
+opt-level = 2

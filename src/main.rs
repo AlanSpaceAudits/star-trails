@@ -1,0 +1,111 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+mod app;
+
+use star_trails::pipeline::{analyze, Kind, Opts};
+use std::path::{Path, PathBuf};
+
+const USAGE: &str = "Star Trails: fits star-trail footage to one fixed rotation pole and tests whether the stars keep their separations
+
+Usage:
+  star-trails                       open the window
+  star-trails gui [INPUT]           open the window (INPUT is loaded)
+  star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
+                            [--fov DEG] [--center X,Y] [--credit TEXT]
+
+  INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
+  --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
+  --lat: latitude of the camera in degrees (south negative). Fisheye: sets the zenith. Equirect: not needed.
+  --out: output folder (default: star_trails_out next to the input).
+  --size: size of the 360 frame and the declination layout (default 3200x1600).
+  --step: frame gap of the head pairs (default 5).
+  --fov, --center: photo mode, fisheye: lens field across the shorter side of the frame, and lens centre.
+  --credit: footage credit printed in the report.";
+
+fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
+    let (a, b) = s.split_once(sep).ok_or(format!("{what}: expected two numbers separated by '{sep}'"))?;
+    let p = |v: &str| v.trim().parse::<f64>().map_err(|_| format!("{what}: '{v}' is not a number"));
+    Ok((p(a)?, p(b)?))
+}
+
+pub fn default_out(input: &Path) -> PathBuf {
+    input.parent().unwrap_or(Path::new(".")).join("star_trails_out")
+}
+
+fn cli(a: &[String]) -> Result<(), String> {
+    match a[0].as_str() {
+        "analyze" => {
+            let mut o = Opts::default();
+            let (mut input, mut out) = (None, None);
+            let mut it = a[1..].iter();
+            while let Some(x) = it.next() {
+                if let Some(k) = x.strip_prefix("--") {
+                    let (k, v) = match k.split_once('=') {
+                        Some((k, v)) => (k.to_string(), v.to_string()),
+                        None => (k.to_string(), it.next().ok_or(format!("--{k} needs a value"))?.clone()),
+                    };
+                    let num = |v: &str| v.trim().parse::<f64>().map_err(|_| format!("--{k}: '{v}' is not a number"));
+                    match k.as_str() {
+                        "kind" => o.kind = Some(v.parse::<Kind>()?),
+                        "lat" => o.lat = Some(num(&v)?),
+                        "out" => out = Some(PathBuf::from(v)),
+                        "size" => {
+                            let (w, h) = parse_pair(&v.to_ascii_lowercase(), 'x', "--size")?;
+                            if w < 16.0 || h < 16.0 {
+                                return Err("--size: at least 16x16".into());
+                            }
+                            o.size = (w as usize, h as usize);
+                        }
+                        "step" => o.step = v.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("--step: a whole number from 1")?,
+                        "fov" => o.fov = Some(num(&v)?),
+                        "center" | "centre" => o.center = Some(parse_pair(&v, ',', "--center")?),
+                        "credit" => o.credit = v,
+                        _ => return Err(format!("unknown option --{k}\n\n{USAGE}")),
+                    }
+                } else if input.is_none() {
+                    input = Some(PathBuf::from(x));
+                } else {
+                    return Err("give exactly one input".into());
+                }
+            }
+            let input = input.ok_or(format!("give an input\n\n{USAGE}"))?;
+            let out = out.unwrap_or_else(|| default_out(&input));
+            let t0 = std::time::Instant::now();
+            let r = analyze(&input, &o, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))?;
+            for l in r.lines() {
+                println!("{l}");
+            }
+            for p in r.write(&out)? {
+                println!("wrote {}", p.display());
+            }
+            eprintln!("time {:.1} s", t0.elapsed().as_secs_f64());
+        }
+        "gui" => return app::run(a.get(1).map(PathBuf::from), None),
+        "-h" | "--help" | "help" => println!("{USAGE}"),
+        o => return Err(format!("unknown command '{o}'\n\n{USAGE}")),
+    }
+    Ok(())
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.is_empty() {
+        if let Err(e) = app::run(None, None) {
+            eprintln!("window: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    // The Windows release build has no console of its own; borrow the one it was started from for the CLI.
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+        }
+        unsafe { AttachConsole(u32::MAX) };
+    }
+    if let Err(e) = cli(&a) {
+        eprintln!("Stopped: {e}");
+        std::process::exit(1);
+    }
+}
