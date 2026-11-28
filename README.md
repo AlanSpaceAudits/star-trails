@@ -16,6 +16,7 @@ Star Trails measures star-trail footage and answers one question: **does every s
 Drop in footage from a camera fixed to the ground. Star Trails finds the stars, fits the lens and the pole from the motion of the stars alone,
 lays the same pixels out again in a 360 frame and in a declination layout, and measures the tilt of every trail.
 Two simulated skies with a known answer go through the same steps, so every result comes with its own check.
+From the pole alone it also measures **the latitude of the camera**: no GPS, no star catalogue, only the motion of the stars.
 
 It reads:
 
@@ -26,6 +27,11 @@ It reads:
 It runs on **Windows, Linux and macOS**, as a window or from the terminal.
 
 <p align="center">
+  <img src="docs/images/gui_results.png" alt="Star Trails results page: the lens, the pole and the latitude measured from the stars" width="100%">
+  <br><sub>The Results page: the lens rule with a worked example, the pole, and the latitude from the stars. Cyan is measured, amber is worked out from measurements, grey is given by you.</sub>
+</p>
+
+<p align="center">
   <img src="docs/images/gui_input_circles.png" alt="Star Trails window: the footage with the fitted circles of fixed declination" width="100%">
   <br><sub>The window: ESO 4K fulldome footage with the fitted circles of fixed declination (amber).</sub>
 </p>
@@ -34,13 +40,14 @@ It runs on **Windows, Linux and macOS**, as a window or from the terminal.
 
 1. Download the program for your system from the [latest release](https://github.com/AlanSpaceAudits/star-trails/releases/latest).
 2. Start it. Drop a folder of frames, a video or a photo on the window.
-3. Type the latitude of the camera (south negative) and press **Run**.
-4. Look through the tabs. Press **Export** to save the images, the numbers and an HTML report.
+3. Press **Run**. Leave the latitude blank to measure it from the stars, or type it (south negative) to compare.
+4. Read the Results page, then look through the other tabs. Press **Export** to save the images, the numbers and an HTML report.
 
 From the terminal:
 
 ```
-star-trails analyze my_frames/ --lat -29.26 --out results/
+star-trails analyze my_frames/ --out results/
+star-trails analyze my_frames/ --lat -29.26 --out results/     # also compare with a known latitude
 ```
 
 ## What you get
@@ -77,7 +84,8 @@ star-trails analyze my_frames/ --lat -29.26 --out results/
 |---|---|
 | Star-head pairs fitted | 80,643 |
 | Lens picked by the stars | equisolid (median miss 0.60 px; equidistant 0.86, orthographic 1.10, stereographic 1.45) |
-| Pole from the lens axis | 60.83°. The latitude of La Silla predicts 60.74°. The latitude is not used in the fit. |
+| Pole from the lens axis | 60.83°. The latitude is not used in the fit. |
+| **Latitude from the stars** (camera pointed straight up) | **29.17° S ± 0.09°** (1 sd, 50 resamples). La Silla is at 29.26° S: 0.09° apart, about 10 km. |
 | One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.40 / 2.89 px |
 | Same test, simulated fixed sky | 0.00 / 0.01 / 0.01 px |
 | Same test, simulated drifting sky | 1.51 / 8.71 / 24.5 px (65% of stars found at 90 frames) |
@@ -89,7 +97,7 @@ The real trails measure like the fixed sky, 40 times below the drifting sky.
 
 ## How it works
 
-Six steps. Each step uses only the footage and the latitude of the camera.
+Seven steps. Each step uses only the footage.
 
 1. **Every pixel is a direction.** A lens rule turns the distance r from the image centre into the angle θ from the lens axis.
    The four common fisheye rules are equidistant (r = kθ), equisolid (r = 2k sin θ/2), stereographic (r = 2k tan θ/2) and orthographic (r = k sin θ).
@@ -103,7 +111,9 @@ Six steps. Each step uses only the footage and the latitude of the camera.
    a 360 frame (azimuth, altitude) and a declination layout (angle around the pole, distance from the pole).
 5. **Measure each trail's tilt.** In the declination layout a trail at fixed declination is level.
    The structure tensor measures the direction of the streaks at every pixel and gives the slope in degrees of declination per degree turned.
-6. **Check the method on known skies.** A simulated fixed sky and a simulated drifting sky, with the same lens, pole and turning rate,
+6. **Read the latitude off the pole.** With the camera pointed straight up, the lens axis is the zenith, so the pole's angle from the lens axis is 90° minus the latitude.
+   The sense of rotation tells north from south. A bootstrap of the fit gives the spread.
+7. **Check the method on known skies.** A simulated fixed sky and a simulated drifting sky, with the same lens, pole and turning rate,
    go through steps 3 to 5. The rotation test also repeats step 3 over gaps of 30 and 90 frames, where any drift builds up.
 
 The full formulas and settings are below, in [The method in detail](#the-method-in-detail).
@@ -141,12 +151,15 @@ Start the program with no arguments, or with `star-trails gui`.
 
 1. Drop a folder of frames, an image or a video on the window, or press "Folder of frames..." or "File...".
 2. Leave Kind on auto, or choose fisheye, equirect or photo.
-3. For a fisheye camera, type the latitude of the camera (south negative). It sets the zenith for the 360 frame. Without it, the lens axis is taken as the zenith.
+3. Leave the latitude blank to measure it from the stars (the camera is taken as pointed straight up, so the lens axis is the zenith).
+   Type it (south negative) to set the zenith from it and to see both latitudes and their difference.
 4. Press Run. The work runs in the background and the bar shows each step.
 5. Press Export to write the images, the JSON and the HTML report to a folder.
 
-The tabs show the input with circles of fixed declination, the 360 frame, the declination layout, the residuals of the fit,
-the lens models, the rotation test, the slope histograms and the numbers. The Lens field picks the lens model (auto by default).
+The Results tab comes first. It reads from top to bottom: the footage, the stars found, the lens (with a worked example of θ for one pixel),
+the pole and the latitude, the rotation test, the trail slope and a verdict built from the numbers. Technical extras sit under each "Details".
+The other tabs show the input with circles of fixed declination, the 360 frame, the declination layout, the residuals of the fit,
+the lens models, the rotation test and the slope histograms. The Lens field picks the lens model (auto by default).
 The checkbox on the 360 and declination tabs turns the circles on and off.
 
 ## The command line
@@ -154,13 +167,13 @@ The checkbox on the 360 and declination tabs turns the circles on and off.
 ```
 star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                          [--fov DEG] [--center X,Y] [--credit TEXT]
+                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--kind` | Blank: one image is a photo; frames twice as wide as high are equirect; other frames are fisheye. |
-| `--lat` | Latitude of the camera in degrees, south negative. Fisheye: sets the zenith. Equirect: the latitude is measured. |
+| `--lat` | Latitude of the camera in degrees, south negative. Blank: measured from the stars. Given: sets the zenith (fisheye) and is shown next to the latitude from the stars. |
 | `--out` | Output folder. Default: `star_trails_out` next to the input. |
 | `--size` | Size of the 360 frame and the declination layout. Default `3200x1600`. |
 | `--step` | Frame gap of the head pairs. Default 5. |
@@ -168,8 +181,9 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--dec-top` | Declination at the top of the layouts. Default: the top of the covered sky, rounded up to 10 deg. |
 | `--fov`, `--center` | Photo mode, fisheye: field across the shorter side of the frame, and the lens centre in pixels. |
 | `--credit` | Footage credit printed in the report. |
+| `--details` | Also print the technical extras of each section. |
 
-The command prints the key numbers and writes:
+The command prints the results page (in colour in a terminal) and writes:
 
 - `NAME_input_circles.png`
 - `NAME_360.png`, `NAME_360_circles.png`
@@ -247,10 +261,22 @@ With `--lens auto` each of the four models is tried and the lowest median angle 
 
 ### Zenith and latitude
 
-360 frame: the zenith is known, so the latitude is the altitude of the pole.
+Latitude from the stars, always reported:
 
-Fisheye with a latitude: the zenith is the pole turned toward the lens axis by 90 deg - |latitude|, in the plane of the pole and the axis.
-Fisheye without a latitude: the lens axis is the zenith.
+```
+fisheye, camera pointed straight up:  latitude = 90° − (angle of the pole from the lens axis)
+360 frame, level:                     latitude = altitude of the pole
+sign:                                 the sky turns by a positive angle about the axis to the south celestial pole,
+                                      so a visible south pole means a south latitude
+```
+
+For one photo the sense of rotation is not known, so the sign comes from a typed latitude, or the latitude is given without N or S.
+The spread is a bootstrap: 50 resamples of the pairs (or the streak points of a photo), drawn with replacement, fixed seed.
+For video the lens rule stays fixed and the lens centre, scale and pole are fitted again for each resample; for a photo the lens stays fixed and the pole is fitted again.
+The report gives the standard deviation and the 95 % range. With a typed latitude it also gives the difference in degrees and km (1° = 111.2 km).
+
+Zenith: 360 frame: up in the frame. Fisheye with a typed latitude: the pole turned toward the lens axis by 90° − |latitude|, in the plane of the pole and the axis.
+Fisheye without a latitude: the lens axis (camera pointed straight up).
 
 ### Reprojections
 
@@ -302,7 +328,8 @@ That moves the lens centre by 0.2 px. With the reference pairs, the program give
 With the reference lens and pole, the real-trail slope is 0.019677 (median) and 0.056183 (p90).
 The control skies use a different anti-aliased line drawing than OpenCV, which moves their medians by 0.0002 (fixed) and 0.001 (drift).
 
-ESO 4K master (231 frames, 4096 x 4096, detected on the 2048 px grid), `--lat -29.26 --dec-top 60`:
+ESO 4K master (231 frames, 4096 x 4096, detected on the 2048 px grid), `--lat -29.26 --dec-top 60`.
+Without `--lat` the latitude from the stars is 29.173° S ± 0.087° (95 % range 28.988° to 29.336°); the other numbers are the same.
 
 | Number | Reference | star-trails |
 |---|---|---|
@@ -328,7 +355,8 @@ cargo test --release
 ```
 
 The tests cover the Rodrigues rotation, the camera round trips, a synthetic fisheye video fitted back to its lens and axis,
-a synthetic 360 video fitted back to its pole and latitude, a synthetic photo fitted back to its pole,
+a synthetic 360 video fitted back to its pole and latitude, a synthetic fisheye video on the zenith that gives back its latitude (35° S),
+a synthetic photo fitted back to its pole,
 the slope of a fixed sky (about 0) and of a drifting sky (about 0.25), and the NumPy random generator.
 
 Screenshots of the window, rendered offscreen:
