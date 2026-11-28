@@ -61,12 +61,16 @@ pub struct Opts {
     pub masks: Vec<[f64; 4]>,
     /// Frames to use, first and last, counted from 1.
     pub frames: Option<(usize, usize)>,
+    /// Hold the lens centre on the image circle (true) or fit it, started at the circle (false).
+    pub center_on_circle: bool,
+    /// Seconds between frames: holds the turn per frame at 360 deg x interval / 86,164.1 s.
+    pub interval: Option<f64>,
     pub credit: String,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: 5, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: 5, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, credit: String::new() }
     }
 }
 
@@ -149,16 +153,41 @@ pub struct Analysis {
     pub stack_circles: Option<RgbImage>,
     /// Temporary folder of a decoded video; kept while the analysis is in use (playback reads from it).
     pub tmp: Option<std::sync::Arc<TempDir>>,
+    /// Why frames were left out.
+    pub drop_rules: Vec<track::DropRule>,
+    /// Lens image circle in frame pixels, and the heads left out beyond 0.95 of its radius.
+    pub circle: Option<track::Circle>,
+    pub outside_heads: usize,
+    pub center_on_circle: bool,
+    pub lat: LatChecks,
+}
+
+/// Other latitudes from the same footage, to show how firmly the footage fixes it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LatChecks {
+    /// Latitude with the lens centre held on the image circle, and with it fitted.
+    pub center_held: Option<f64>,
+    pub center_free: Option<f64>,
+    /// Latitudes of the lens rules whose median miss is within 10 % of the best: (rule, latitude).
+    pub rules: Vec<(String, f64)>,
+    pub rule_range: Option<(f64, f64)>,
+    /// Turn per frame from the fit and from the timing, degrees, when an interval is given.
+    pub turn_fit_deg: Option<f64>,
+    pub turn_timing_deg: Option<f64>,
+    pub interval_s: Option<f64>,
+    /// Shown when the footage does not pin the lens down.
+    pub warning: Option<String>,
 }
 
 /// Where the trails of the trail views and the slope test come from.
 #[derive(Clone, Debug, Serialize)]
 pub struct Trails {
-    /// True: built here by stacking; false: already in the footage (the last used frame).
+    /// True: built here by stacking; false: already in the footage.
     pub built: bool,
     pub frames: usize,
-    /// Share of pixels where the maximum over the used frames is brighter than the last used frame by more than 25.
-    pub new_in_max: f64,
+    /// Share of the star-pixel changes between frames that are a star leaving a pixel: near 0 when each frame keeps
+    /// the trails of the frames before it.
+    pub leave_share: f64,
 }
 
 impl Trails {
@@ -296,6 +325,9 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut used = vec![true; frames.len()];
     let (mut heads, mut masked_heads, mut static_heads, mut trails, mut stack_gray) = (vec![], 0, 0, None, None);
     let mut view_frame = frames.len() - 1;
+    let mut drop_rules = vec![];
+    let (mut outside_heads, mut circle_full) = (0, None);
+    let mut lat_checks = LatChecks::default();
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
         LensRow { model: l, median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
@@ -325,14 +357,20 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let d = Detect::for_frames(w, h, equirect, o.step.max(1));
         let (dw, dh) = (w / d.factor, h / d.factor);
         let n = frames.len();
-        let sc = track::scan(&frames, &d, &track::ScanOpts { masks: o.masks.clone() }, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
+        let sc = track::scan(&frames, &d, &track::ScanOpts { masks: o.masks.clone(), circle: !equirect }, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
         for &i in &sc.dropped {
             used[i] = false;
         }
         if used.iter().filter(|u| **u).count() < 3 {
             return Err("fewer than 3 frames are left after the bright-frame check".into());
         }
-        trails = Some(Trails { built: sc.new_in_max > 0.10, frames: used.iter().filter(|u| **u).count(), new_in_max: sc.new_in_max });
+        trails = Some(Trails { built: !sc.builds_up, frames: used.iter().filter(|u| **u).count(), leave_share: sc.leave_share });
+        drop_rules = sc.rules.clone();
+        outside_heads = sc.outside_heads;
+        let circ = sc.circle.map(|c| (c.cx, c.cy, c.r));
+        circle_full = sc.circle.map(|c| track::Circle { cx: c.cx * d.factor as f64, cy: c.cy * d.factor as f64, r: c.r * d.factor as f64, ..c });
+        let turn_held = o.interval.map(|t| (t * d.step as f64 / 86164.1 * std::f64::consts::TAU).abs());
+        let hold = track::Hold { center: if o.center_on_circle { circ.map(|c| (c.0, c.1)) } else { None }, turn: turn_held };
         stack_gray = Some((sc.stack.clone(), sc.w, sc.h));
         view_frame = sc.last_used;
         heads_total = sc.heads.iter().map(|v| v.len()).sum();
@@ -341,10 +379,37 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let (t, model) = if equirect {
             progress(&format!("fit: {} head pairs, 48 starts", pr.len()), 0.5);
             let m = Model::Equirect(Equirect { w: dw, h: dh });
-            (track::fit(&pr, dw, dh, m)?, m)
+            (track::fit_circle(&pr, dw, dh, m, None, hold)?, m)
         } else {
             progress(&format!("fit: {} head pairs, lens models", pr.len()), 0.5);
-            let (fits, best) = track::fit_lenses(&pr, dw, dh, o.lens)?;
+            let (fits, best) = track::fit_lenses(&pr, dw, dh, o.lens, circ, hold)?;
+            // how firmly the footage fixes the latitude: the other lens rules, the centre held or free, the free turn
+            let lat_of = |f: &TrackFit| crate::sky::lat_from_axis(f.s);
+            let bestm = fits.iter().map(|f| f.fit.median_px).fold(f64::INFINITY, f64::min);
+            lat_checks.rules = fits.iter().filter(|f| f.fit.median_px <= 1.1 * bestm).map(|f| (f.model.name().to_string(), lat_of(&f.fit))).collect();
+            let lr: Vec<f64> = lat_checks.rules.iter().map(|r| r.1).collect();
+            if lr.len() > 1 {
+                lat_checks.rule_range = Some((lr.iter().cloned().fold(f64::INFINITY, f64::min), lr.iter().cloned().fold(f64::NEG_INFINITY, f64::max)));
+            }
+            let chosen = Model::Fisheye(fits[best].model);
+            if let Some(c) = circ {
+                let other = track::Hold { center: if o.center_on_circle { None } else { Some((c.0, c.1)) }, ..hold };
+                if let Ok(f2) = track::fit_circle(&pr, dw, dh, chosen, circ, other) {
+                    let (main, alt) = (lat_of(&fits[best].fit), lat_of(&f2));
+                    if o.center_on_circle {
+                        (lat_checks.center_held, lat_checks.center_free) = (Some(main), Some(alt));
+                    } else {
+                        (lat_checks.center_free, lat_checks.center_held) = (Some(main), Some(alt));
+                    }
+                }
+            }
+            if let Some(t) = turn_held {
+                lat_checks.interval_s = o.interval;
+                lat_checks.turn_timing_deg = Some(t.to_degrees() / d.step as f64);
+                if let Ok(f3) = track::fit_circle(&pr, dw, dh, chosen, circ, track::Hold { turn: None, ..hold }) {
+                    lat_checks.turn_fit_deg = Some(f3.a.abs().to_degrees() / d.step as f64);
+                }
+            }
             lenses = fits
                 .iter()
                 .map(|f| {
@@ -358,11 +423,15 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         };
         let full = scale_cam(&t.cam, fd, w, h);
         progress("latitude: bootstrap of the pole (50 resamples)", 0.55);
-        boot = track::bootstrap_axes(&pr, model, &t.q, 50, 7);
+        boot = track::bootstrap_axes(&pr, model, track::Hold { center: hold.center, turn: hold.turn.map(|_| t.a) }, &t.q, 50, 7);
         boot_method = format!(
             "50 resamples of the {} pairs, drawn with replacement; {} pole fitted again for each",
             sep(pr.len()),
-            if equirect { "360 frame," } else { "lens rule fixed; lens centre, scale and" }
+            match (equirect, hold.center.is_some()) {
+                (true, _) => "360 frame,",
+                (false, true) => "lens rule and centre fixed; lens scale and",
+                (false, false) => "lens rule fixed; lens centre, scale and",
+            }
         );
         let r = (full, t.s, Some(t.a));
         gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side));
@@ -382,6 +451,30 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         sky.dec_top = t;
     }
     let lat_est = Some(LatEstimate::new(s, sky.south, &boot, boot_method));
+    if let Some(e) = &lat_est {
+        let sign = if e.deg < 0.0 { -1.0 } else { 1.0 };
+        for r in lat_checks.rules.iter_mut() {
+            r.1 *= sign;
+        }
+        lat_checks.rule_range = lat_checks.rule_range.map(|(a, b)| if sign < 0.0 { (-b, -a) } else { (a, b) });
+        lat_checks.center_held = lat_checks.center_held.map(|v| v * sign);
+        lat_checks.center_free = lat_checks.center_free.map(|v| v * sign);
+        let mut all: Vec<f64> = vec![e.deg];
+        all.extend(lat_checks.rules.iter().map(|r| r.1));
+        let spread_rules = lat_checks.rule_range.map_or(0.0, |(a, b)| b - a);
+        let spread_centre = match (lat_checks.center_held, lat_checks.center_free) {
+            (Some(a), Some(b)) => {
+                all.extend([a, b]);
+                (a - b).abs()
+            }
+            _ => 0.0,
+        };
+        if spread_rules > 1.0 || spread_centre > 1.0 {
+            let (lo, hi) = (all.iter().cloned().fold(f64::INFINITY, f64::min), all.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+            let f = |v: f64| format!("{:.1}° {}", v.abs(), if v < 0.0 { "S" } else { "N" });
+            lat_checks.warning = Some(format!("The footage does not pin the lens down; the latitude range is {} to {}.", f(lo), f(hi)));
+        }
+    }
     if let (Some(l), Some(south)) = (o.lat, sky.south) {
         if turn.is_some() && (l < 0.0) != south {
             notes.push(format!(
@@ -521,6 +614,11 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         stack,
         stack_circles,
         tmp,
+        drop_rules,
+        circle: circle_full,
+        outside_heads,
+        center_on_circle: o.center_on_circle,
+        lat: lat_checks,
     })
 }
 
@@ -602,6 +700,11 @@ impl Analysis {
             "latitude_from_stars": self.lat_est,
             "latitude_given": self.lat_given,
             "trails": self.trails,
+            "image_circle": self.circle,
+            "heads_outside_circle": self.outside_heads,
+            "center_on_circle": self.center_on_circle,
+            "frames_drop_rules": self.drop_rules,
+            "latitude_checks": self.lat,
             "frames_used": self.used.iter().filter(|u| **u).count(),
             "frames_dropped": self.used.iter().filter(|u| !**u).count(),
             "frame_range": self.range_note,

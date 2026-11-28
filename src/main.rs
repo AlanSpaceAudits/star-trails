@@ -13,7 +13,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
   --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
@@ -28,6 +28,8 @@ Usage:
   --credit: footage credit printed in the report.
   --mask: a region to ignore, in frame pixels (repeat for more); for captions, lights, the ground.
   --frames: use only frames A to B (counted from 1).
+  --center-from: fisheye lens centre: fit (default, started at the image circle) or circle (held on the image circle).
+  --interval: seconds between frames; holds the turn per frame at 360 deg x interval / 86,164.1 s.
   --details: also print the technical extras of each section.
   --video: also write playback videos of the three views with the circles (needs ffmpeg).";
 
@@ -77,6 +79,14 @@ fn cli(a: &[String]) -> Result<(), String> {
                         "dec-top" => o.dec_top = Some(num(&v)?),
                         "mask" => o.masks.extend(star_trails::pipeline::parse_masks(&v)?),
                         "frames" => o.frames = star_trails::pipeline::parse_range(&v)?,
+                        "center-from" | "centre-from" => {
+                            o.center_on_circle = match v.as_str() {
+                                "circle" => true,
+                                "fit" => false,
+                                _ => return Err("--center-from: circle or fit".into()),
+                            }
+                        }
+                        "interval" => o.interval = Some(num(&v)?).filter(|x| *x > 0.0).map(Some).ok_or("--interval: seconds above 0")?,
                         _ => return Err(format!("unknown option --{k}\n\n{USAGE}")),
                     }
                 } else if input.is_none() {

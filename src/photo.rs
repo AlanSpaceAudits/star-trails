@@ -119,7 +119,7 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
     if equirect {
         return Ok((vec![fit_cam(&cand, Cam::Equirect(Equirect { w, h }), PI, "360 frame".to_string(), half_side)?], 0));
     }
-    let circle = image_circle(gray, w, h);
+    let circle = crate::track::find_circle(gray, w, h).map(|c| (c.cx, c.cy, c.r)).or_else(|| image_circle(gray, w, h));
     let (cx, cy, c_from) = match (center, circle) {
         (Some(c), _) => (c.0, c.1, "centre given".to_string()),
         (None, Some((x, y, _))) => (x, y, format!("centre of the image circle ({x:.1}, {y:.1})")),

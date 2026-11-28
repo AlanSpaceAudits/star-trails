@@ -69,6 +69,8 @@ struct App {
     dec_top: String,
     masks: String,
     frame_range: String,
+    interval: String,
+    center_on_circle: bool,
     lat: String,
     size: String,
     step: String,
@@ -100,6 +102,8 @@ impl Default for App {
             dec_top: String::new(),
             masks: String::new(),
             frame_range: String::new(),
+            interval: String::new(),
+            center_on_circle: false,
             lat: String::new(),
             size: "3200x1600".into(),
             step: "5".into(),
@@ -176,6 +180,8 @@ impl App {
             dec_top: num(&self.dec_top, "top declination")?,
             masks: star_trails::pipeline::parse_masks(&self.masks)?,
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
+            center_on_circle: self.center_on_circle,
+            interval: num(&self.interval, "interval")?.filter(|x| *x > 0.0),
             credit: self.credit.clone(),
         })
     }
@@ -340,6 +346,10 @@ impl App {
             field(ui, "Top declination (deg)", &mut self.dec_top, "blank: top of the covered sky");
             field(ui, "Masks x,y,w,h", &mut self.masks, "regions to ignore, ';' between; blank: none");
             field(ui, "Frames", &mut self.frame_range, "first..last, e.g. 10..300; blank: all");
+            field(ui, "Interval (s)", &mut self.interval, "seconds between frames; blank: turn from the fit");
+            ui.label("Lens centre");
+            ui.checkbox(&mut self.center_on_circle, "hold on the image circle");
+            ui.end_row();
             field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
             field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");
             let r = ui.label("Footage credit");

@@ -166,13 +166,21 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             ("Frames used".into(), vec![m(format!("{} of {}", sep(nused), sep(a.frames))), t(a.range_note.as_ref().map_or(String::new(), |r| format!(" ({r})")))]),
             ("Heads in masks".into(), vec![m(sep(a.masked_heads)), t(format!(" ({} mask{})", a.masks.len(), if a.masks.len() == 1 { "" } else { "s" }))]),
             ("Heads at fixed spots".into(), vec![m(sep(a.static_heads)), t(" (a spot with a head in more than 30 % of the frames: captions, lights)")]),
+            ("Heads outside the image circle".into(), vec![m(sep(a.outside_heads)), t(" (beyond 0.95 of its radius)")]),
         ]));
+        if !a.drop_rules.is_empty() {
+            det.push(Block::Table(
+                vec!["frames left out".into(), "rule".into()],
+                a.drop_rules.iter().map(|r| vec![m(sep(r.frames)), t(r.rule.clone())]).collect(),
+                None,
+            ));
+        }
     }
     let stars = match (&a.track, &a.photo) {
         (Some(tr), _) => {
             let mut v = vec![m(sep(a.heads_total)), t(" star positions found; "), m(sep(tr.pairs)), t(format!(" matched {} frames apart.", a.detect.map_or(5, |x| x.step)))];
             if ndrop > 0 {
-                v.extend([t(" "), m(sep(ndrop)), t(" frames left out for a sudden or large change in brightness.")]);
+                v.extend([t(" "), m(sep(ndrop)), t(" frames left out (too bright, a sudden change, or too few stars; see Details).")]);
             }
             v
         }
@@ -203,7 +211,24 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
                         }),
                     ],
                 ),
-                ("Centre (cx, cy)".into(), vec![d(format!("{}, {} px", num(f.cx, 1), num(f.cy, 1)))]),
+                (
+                    "Image circle".into(),
+                    match a.circle {
+                        Some(c) => vec![m(format!("centre ({}, {}) px, radius {} px", num(c.cx, 1), num(c.cy, 1), num(c.r, 1))), t(format!(" (edge fit, rms {} px)", num(c.rms, 1)))],
+                        None => vec![t(if a.photo.is_some() { "see Details" } else { "not found: the lens centre comes from the stars alone" })],
+                    },
+                ),
+                (
+                    "Centre (cx, cy)".into(),
+                    vec![
+                        d(format!("{}, {} px", num(f.cx, 1), num(f.cy, 1))),
+                        t(match (a.circle.is_some(), a.center_on_circle) {
+                            (true, true) => " (held on the image circle)",
+                            (true, false) => " (fitted from the stars, started at the image circle)",
+                            _ => "",
+                        }),
+                    ],
+                ),
                 ("Scale k".into(), vec![d(format!("{} px", num(f.k, 1)))]),
                 ("Field across the frame".into(), vec![d(deg(a.fov_deg().unwrap_or(0.0), 1))]),
             ])];
@@ -321,6 +346,22 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             if equirect { "Latitude from the stars".to_string() } else { "Latitude from the stars (camera pointed straight up)".to_string() },
             vec![d(lat_text(e.deg, e.sign_known, 3)), t(" ± "), d(deg(e.sd_deg, 3)), t(format!(" (1 sd, {} resamples)", e.resamples))],
         )];
+        let lc = &a.lat;
+        if let Some((lo, hi)) = lc.rule_range {
+            lr.push((
+                "Lens-rule spread".into(),
+                vec![d(format!("{} to {}", lat_text(lo, e.sign_known, 2), lat_text(hi, e.sign_known, 2))), t(format!(" ({})", lc.rules.iter().map(|r| format!("{} {}", r.0, deg(r.1.abs(), 2))).collect::<Vec<_>>().join(", ")))],
+            ));
+        }
+        if let (Some(h), Some(fr)) = (lc.center_held, lc.center_free) {
+            lr.push(("Centre held on the circle / fitted".into(), vec![d(lat_text(h, e.sign_known, 3)), t(" / "), d(lat_text(fr, e.sign_known, 3))]));
+        }
+        if let (Some(tf), Some(tt)) = (lc.turn_fit_deg, lc.turn_timing_deg) {
+            lr.push((
+                "Turn per frame".into(),
+                vec![t("held at "), g(format!("{}°", num(tt, 4))), t(format!(" from {} s between frames; the fit alone gives ", num(lc.interval_s.unwrap_or(0.0), 1))), d(format!("{}°", num(tf, 4)))],
+            ));
+        }
         if let Some(l) = a.lat_given {
             lr.push(("Latitude given".into(), vec![g(lat_text(l, true, 3))]));
             let diff = if e.sign_known { e.deg - l } else { e.deg.abs() - l.abs() };
@@ -328,6 +369,12 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         }
         lr.push(("Zenith used".into(), vec![t(a.sky.zenith_from.clone())]));
         blocks.push(Block::Rows(lr));
+        if !equirect {
+            blocks.push(Block::Sentence(vec![t("Assumes the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees. The ± covers resampling of the pairs only.")]));
+        }
+        if let Some(wn) = &lc.warning {
+            blocks.push(Block::Sentence(vec![d(wn.clone())]));
+        }
         details.push(Block::Rows(vec![
             ("Bootstrap".into(), vec![t(e.method.clone())]),
             ("95 % range of |latitude|".into(), vec![d(format!("{} to {}", deg(e.lo_deg, 3), deg(e.hi_deg, 3)))]),
@@ -403,7 +450,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         details: vec![Block::Rows(vec![
             ("p90".into(), vec![m(num(s.real.p90, 4)), t(" / "), (num(s.fixed.p90, 4), Src::Fixed), t(" / "), (num(s.drift.p90, 4), Src::Drift)]),
             ("Pixels measured".into(), vec![m(sep(s.real.n)), t(" / "), (sep(s.fixed.n), Src::Fixed), t(" / "), (sep(s.drift.n), Src::Drift)]),
-            ("Stack test".into(), vec![t(a.trails.as_ref().map_or("-".into(), |x| format!("{} % of pixels brighter in the maximum of all used frames than in the last one (more than 10 %: trails built here)", num(x.new_in_max * 100.0, 2))))]),
+            ("Stack test".into(), vec![t(a.trails.as_ref().map_or("-".into(), |x| format!("{} % of the star-pixel changes between frames are a star leaving a pixel (below 15 %: the footage builds up its own trails)", num(x.leave_share * 100.0, 1))))]),
             ("Layout".into(), vec![t(format!("{} × {} px, top {}, blur sigmas {} and {} px", sep(s.layout_w), sep(s.layout_h), deg(a.sky.dec_top, 0), num(s.sigma_pre, 0), num(s.sigma_tensor, 0)))]),
             ("Controls".into(), vec![t(format!("{} stars, seed {}; {}", s.stars, s.seed, a.sim_note))]),
         ])],
@@ -428,6 +475,9 @@ pub fn verdict(a: &Analysis) -> Spans {
         vec![t("The trail slope is closer to the drifting sky than to the fixed sky. ")]
     };
     o.extend([t("Slope "), m(format!("{}°/°", num(r, 4))), t(" against "), (format!("{}°/°", num(f, 4)), Src::Fixed), t(" for the fixed sky and "), (format!("{}°/°", num(dr, 4)), Src::Drift), t(" for the drifting sky.")]);
+    if let Some(wn) = &a.lat.warning {
+        o.extend([t(" "), d(wn.clone())]);
+    }
     if let Some(gt) = &a.gaps {
         if let (Some(gap), Some(Some(rr)), Some(Some(dd))) = (gt.gaps.last(), gt.real.last(), gt.drift.last()) {
             o.extend([t(format!(" Over {gap} frames one rotation misses by ")), m(format!("{} px", num(rr.median_px, 2))), t("; the drifting sky misses by "), (format!("{} px", num(dd.median_px, 2)), Src::Drift), t(".")]);

@@ -78,26 +78,49 @@ pub fn box_down(g: &[u8], w: usize, h: usize, f: usize) -> (usize, usize, Vec<u8
 pub struct ScanOpts {
     /// Regions to ignore, (x, y, w, h) in frame pixels.
     pub masks: Vec<[f64; 4]>,
+    /// Look for the lens image circle and keep heads inside 0.95 of its radius.
+    pub circle: bool,
+}
+
+/// One reason frames were left out, in plain words, and how many.
+#[derive(Clone, Debug, Serialize)]
+pub struct DropRule {
+    pub rule: String,
+    pub frames: usize,
+}
+
+/// The lens image circle found in the median frame (detection-grid pixels).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Circle {
+    pub cx: f64,
+    pub cy: f64,
+    pub r: f64,
+    pub rms: f64,
+    pub points: usize,
 }
 
 /// Result of the frame scan, in detection-grid pixels.
 pub struct Scan {
     /// Heads of difference k (frames k and k + 1); empty when either frame was dropped.
     pub heads: Vec<Vec<(f64, f64)>>,
-    /// Mean gray level of each frame.
     pub means: Vec<f64>,
-    /// Frames left out of head detection and of the stack (sudden brightness change, too bright, or saturated).
+    /// Frames left out of head detection and of the stack, and why.
     pub dropped: Vec<usize>,
+    pub rules: Vec<DropRule>,
     pub masked_heads: usize,
     /// Heads at a spot that keeps showing a head in many frames (captions, blinking lights).
     pub static_heads: usize,
+    /// Heads outside 0.95 of the image-circle radius.
+    pub outside_heads: usize,
+    pub circle: Option<Circle>,
     pub w: usize,
     pub h: usize,
     /// Per-pixel maximum over the used frames of (frame - local mean), clipped at 0: the trails built here.
     pub stack: Vec<u8>,
-    /// Share of pixels where the plain maximum over the used frames is brighter than the last used frame by
-    /// more than 25 gray levels: near 0 when the footage builds up its own trails.
-    pub new_in_max: f64,
+    /// True when each frame keeps the trails of the frames before it (the footage builds up its own trails).
+    pub builds_up: bool,
+    /// Share of star-pixel changes between frames that are a star leaving a pixel (near 0 when trails build up).
+    pub leave_share: f64,
     pub last_used: usize,
 }
 
@@ -124,59 +147,233 @@ pub fn highpass(g: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
     out
 }
 
-/// Frames to drop: a sudden brightness change against the frame before, a mean far above the clip's median
-/// (dawn, daylight, moon in the lens), or more than 20 % of the pixels saturated.
-pub fn bright_frames(means: &[f64], saturated: &[f64]) -> Vec<usize> {
-    let n = means.len();
-    if n < 3 {
-        return vec![];
-    }
-    let jumps: Vec<f64> = (1..n).map(|i| (means[i] - means[i - 1]).abs()).collect();
-    let jm = percentile(&jumps, 50.0);
-    let jmad = percentile(&jumps.iter().map(|j| (j - jm).abs()).collect::<Vec<_>>(), 50.0);
-    let mm = percentile(means, 50.0);
-    let mmad = percentile(&means.iter().map(|m| (m - mm).abs()).collect::<Vec<_>>(), 50.0);
-    (0..n)
-        .filter(|&i| {
-            let jump = i > 0 && jumps[i - 1] > (jm + 8.0 * jmad).max(2.0);
-            let level = means[i] > mm + (6.0 * mmad).max(20.0);
-            jump || level || saturated[i] > 0.2
-        })
-        .collect()
+/// Per-frame numbers of the first pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameStat {
+    mean: f64,
+    saturated: f64,
+    /// Median gray level of the sky region (a disk around the frame centre).
+    background: f64,
+    /// Star dots in the sky region: blobs of 2 to 40 px in the high-pass image above 20.
+    stars: f64,
+    /// High-pass pixels that rose or fell by more than 20 against the frame before.
+    rise: f64,
+    fall: f64,
 }
 
-/// Reads every frame twice: first the brightness of each frame, then the heads of each consecutive pair of used
-/// frames and the high-pass trail stack. Frames are decoded in parallel batches at the detection grid.
+fn frame_stat(g: &[u8], hp: &[u8], prev_hp: Option<&[u8]>, w: usize, h: usize) -> FrameStat {
+    let n = g.len() as f64;
+    let (cx, cy, r) = (w as f64 / 2.0, h as f64 / 2.0, 0.35 * w.min(h) as f64);
+    let mut bg = vec![];
+    for y in (0..h).step_by(3) {
+        for x in (0..w).step_by(3) {
+            if (x as f64 - cx).hypot(y as f64 - cy) < r {
+                bg.push(g[y * w + x] as f64);
+            }
+        }
+    }
+    let mask: Vec<bool> = (0..w * h).map(|i| hp[i] > 20 && ((i % w) as f64 - cx).hypot((i / w) as f64 - cy) < r).collect();
+    let stars = components(&mask, w, h).iter().filter(|c| c.0 >= 2 && c.0 <= 40).count() as f64;
+    let (mut rise, mut fall) = (0.0, 0.0);
+    if let Some(p) = prev_hp {
+        for i in (0..g.len()).step_by(2) {
+            let d = hp[i] as i32 - p[i] as i32;
+            if d > 20 {
+                rise += 1.0;
+            } else if d < -20 {
+                fall += 1.0;
+            }
+        }
+    }
+    FrameStat {
+        mean: g.iter().map(|&v| v as f64).sum::<f64>() / n,
+        saturated: g.iter().filter(|&&v| v >= 250).count() as f64 / n,
+        background: percentile(&bg, 50.0),
+        stars,
+        rise,
+        fall,
+    }
+}
+
+/// Frames to leave out, by rule. Always: a sudden brightness change, a mean far above the clip's median, or more than
+/// 20 % saturated pixels. For footage that does not build up trails also: fewer than half the star dots of the
+/// clearest frames (daylight, moon, cloud, a short exposure), then a sky background far above the darkest tenth of
+/// the frames left (moon, twilight, cloud glow).
+fn select_frames(st: &[FrameStat], builds_up: bool) -> (Vec<usize>, Vec<DropRule>) {
+    let n = st.len();
+    let mut why: Vec<Option<usize>> = vec![None; n];
+    if n >= 3 {
+        let means: Vec<f64> = st.iter().map(|s| s.mean).collect();
+        let jumps: Vec<f64> = (1..n).map(|i| (means[i] - means[i - 1]).abs()).collect();
+        let jm = percentile(&jumps, 50.0);
+        let jmad = percentile(&jumps.iter().map(|j| (j - jm).abs()).collect::<Vec<_>>(), 50.0);
+        let mm = percentile(&means, 50.0);
+        let mmad = percentile(&means.iter().map(|m| (m - mm).abs()).collect::<Vec<_>>(), 50.0);
+        for i in 0..n {
+            if i > 0 && jumps[i - 1] > (jm + 8.0 * jmad).max(2.0) {
+                why[i] = Some(0);
+            } else if means[i] > mm + (6.0 * mmad).max(20.0) {
+                why[i] = Some(1);
+            } else if st[i].saturated > 0.2 {
+                why[i] = Some(2);
+            }
+        }
+    }
+    let mut margin = f64::NAN;
+    if !builds_up && n >= 10 {
+        let left: Vec<f64> = (0..n).filter(|&i| why[i].is_none()).map(|i| st[i].stars).collect();
+        let star_lim = 0.5 * percentile(&left, 95.0);
+        for i in 0..n {
+            if why[i].is_none() && st[i].stars < star_lim {
+                why[i] = Some(4);
+            }
+        }
+        let keep: Vec<usize> = (0..n).filter(|&i| why[i].is_none()).collect();
+        let bg: Vec<f64> = keep.iter().map(|&i| st[i].background).collect();
+        let b10 = percentile(&bg, 10.0);
+        let dark: Vec<f64> = bg.iter().copied().filter(|&b| b <= percentile(&bg, 30.0)).collect();
+        let dm = percentile(&dark, 50.0);
+        let dmad = percentile(&dark.iter().map(|b| (b - dm).abs()).collect::<Vec<_>>(), 50.0);
+        margin = (6.0 * dmad).max(20.0);
+        for &i in &keep {
+            if st[i].background > b10 + margin {
+                why[i] = Some(3);
+            }
+        }
+    }
+    let names = [
+        "a sudden change in brightness against the frame before".to_string(),
+        "a mean brightness far above the clip's median (dawn, daylight)".to_string(),
+        "more than 20 % of the pixels saturated".to_string(),
+        format!("sky background more than {margin:.0} gray levels above the darkest tenth of the frames left (moon, twilight, cloud glow)"),
+        "fewer than half the star dots of the clearest frames (daylight, moon, cloud, short exposure)".to_string(),
+    ];
+    let mut rules = vec![];
+    for (k, name) in names.iter().enumerate() {
+        let c = why.iter().filter(|w| **w == Some(k)).count();
+        if c > 0 {
+            rules.push(DropRule { rule: name.clone(), frames: c });
+        }
+    }
+    ((0..n).filter(|&i| why[i].is_some()).collect(), rules)
+}
+
+/// Lens image circle: the strongest bright-to-dark step on 720 rays out from the frame centre (median frame, blurred),
+/// then an algebraic circle fit with outliers trimmed. None when the edge is not a clean circle.
+pub fn find_circle(g: &[u8], w: usize, h: usize) -> Option<Circle> {
+    let s = (w.min(h) as f64 / 600.0).max(1.0);
+    let bl = crate::imgproc::gaussian(&GrayF::from_u8(w, h, g), s);
+    let (cx0, cy0, m) = (w as f64 / 2.0, h as f64 / 2.0, w.min(h) as f64);
+    let mut pts: Vec<(f64, f64)> = vec![];
+    for k in 0..720 {
+        let ang = k as f64 / 720.0 * std::f64::consts::TAU;
+        let (c, sn) = (ang.cos(), ang.sin());
+        let mut prof: Vec<(f64, f64, f32)> = vec![];
+        for r in (0.27 * m) as usize..(0.6 * m) as usize {
+            let (x, y) = (cx0 + r as f64 * c, cy0 + r as f64 * sn);
+            if x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 {
+                break;
+            }
+            prof.push((x, y, bl.d[y as usize * w + x as usize]));
+        }
+        if prof.len() < (0.15 * m) as usize {
+            continue;
+        }
+        let (i, d) = (1..prof.len()).map(|i| (i, prof[i].2 - prof[i - 1].2)).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        if d < -2.0 {
+            pts.push((prof[i].0, prof[i].1));
+        }
+    }
+    let kasa = |p: &[(f64, f64)]| -> Option<(f64, f64, f64)> {
+        let a: Vec<Vec<f64>> = p.iter().map(|q| vec![2.0 * q.0, 2.0 * q.1, 1.0]).collect();
+        let b: Vec<f64> = p.iter().map(|q| q.0 * q.0 + q.1 * q.1).collect();
+        let x = lm::lstsq(a, b)?;
+        Some((x[0], x[1], (x[2] + x[0] * x[0] + x[1] * x[1]).sqrt()))
+    };
+    if pts.len() < 180 {
+        return None;
+    }
+    let mut c = kasa(&pts)?;
+    for _ in 0..4 {
+        let d: Vec<f64> = pts.iter().map(|p| (p.0 - c.0).hypot(p.1 - c.1) - c.2).collect();
+        let sd = (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt();
+        pts = pts.iter().zip(&d).filter(|(_, v)| v.abs() < 2.5 * sd + 1.0).map(|(p, _)| *p).collect();
+        if pts.len() < 180 {
+            return None;
+        }
+        c = kasa(&pts)?;
+    }
+    let rms = (pts.iter().map(|p| ((p.0 - c.0).hypot(p.1 - c.1) - c.2).powi(2)).sum::<f64>() / pts.len() as f64).sqrt();
+    let ok = rms < 0.05 * c.2 && c.2 > 0.3 * m && c.2 < 0.7 * w.max(h) as f64 && c.0 > 0.0 && c.1 > 0.0 && c.0 < w as f64 && c.1 < h as f64;
+    ok.then_some(Circle { cx: c.0, cy: c.1, r: c.2, rms, points: pts.len() })
+}
+
+/// Reads the frames twice. First pass, in order: brightness, sky background, stars and the change of the star pixels
+/// against the frame before, then the frame selection, the median frame and the image circle. Second pass: the heads
+/// of each consecutive pair of used frames and the high-pass trail stack. Frames are decoded in parallel batches.
 pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32) + Sync)) -> Result<Scan, String> {
     let load = |p: &PathBuf| load_gray(p).map(|(w, h, g)| box_down(&g, w, h, d.factor));
-    let stats: Vec<(usize, usize, f64, f64)> = frames
-        .par_iter()
-        .map(|p| {
-            load(p).map(|(w, h, g)| {
-                let n = g.len() as f64;
-                (w, h, g.iter().map(|&v| v as f64).sum::<f64>() / n, g.iter().filter(|&&v| v >= 250).count() as f64 / n)
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let (w, h) = (stats[0].0, stats[0].1);
-    if stats.iter().any(|s| (s.0, s.1) != (w, h)) {
-        return Err("the frames do not all have the same size".into());
-    }
-    progress(0.2);
-    let means: Vec<f64> = stats.iter().map(|s| s.2).collect();
-    let sat: Vec<f64> = stats.iter().map(|s| s.3).collect();
-    let dropped = bright_frames(&means, &sat);
-    let used: Vec<bool> = (0..frames.len()).map(|i| !dropped.contains(&i)).collect();
     let r = ((6.0 * d.side / 1024.0).round() as usize).max(2);
+    let batch = 12;
+    let (mut w, mut h) = (0, 0);
+    let mut st: Vec<FrameStat> = vec![];
+    let mut prev_hp: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < frames.len() {
+        let j = (i + batch).min(frames.len());
+        let g: Vec<(usize, usize, Vec<u8>)> = frames[i..j].par_iter().map(load).collect::<Result<_, _>>()?;
+        if w == 0 {
+            (w, h) = (g[0].0, g[0].1);
+        }
+        if g.iter().any(|f| (f.0, f.1) != (w, h)) {
+            return Err("the frames do not all have the same size".into());
+        }
+        let hps: Vec<Vec<u8>> = g.par_iter().map(|f| highpass(&f.2, w, h, r)).collect();
+        let stats: Vec<FrameStat> = (0..g.len())
+            .into_par_iter()
+            .map(|k| {
+                let prev = if k == 0 { prev_hp.as_deref() } else { Some(hps[k - 1].as_slice()) };
+                frame_stat(&g[k].2, &hps[k], prev, w, h)
+            })
+            .collect();
+        st.extend(stats);
+        prev_hp = hps.into_iter().last();
+        i = j;
+        progress(0.3 * i as f32 / frames.len() as f32);
+    }
+    let shares: Vec<f64> = st.iter().skip(1).filter(|s| s.rise + s.fall > 50.0).map(|s| s.fall / (s.rise + s.fall)).collect();
+    let leave_share = if shares.is_empty() { 0.0 } else { percentile(&shares, 50.0) };
+    let builds_up = leave_share < 0.15;
+    let (dropped, rules) = select_frames(&st, builds_up);
+    let used: Vec<bool> = (0..frames.len()).map(|i| !dropped.contains(&i)).collect();
+    let means: Vec<f64> = st.iter().map(|s| s.mean).collect();
+    let circle = if o.circle {
+        let u: Vec<usize> = (0..frames.len()).filter(|&i| used[i]).collect();
+        let pick: Vec<usize> = (0..u.len().min(31)).map(|k| u[k * u.len() / u.len().min(31).max(1)]).collect();
+        let g: Vec<Vec<u8>> = pick.par_iter().map(|&k| load(&frames[k]).map(|f| f.2)).collect::<Result<_, _>>()?;
+        let mut med = vec![0u8; w * h];
+        med.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let mut v = vec![0u8; g.len()];
+            for (x, o) in row.iter_mut().enumerate() {
+                for (k, f) in g.iter().enumerate() {
+                    v[k] = f[y * w + x];
+                }
+                let mid = v.len() / 2;
+                *o = *v.select_nth_unstable(mid).1;
+            }
+        });
+        find_circle(&med, w, h)
+    } else {
+        None
+    };
+    progress(0.35);
     let masks: Vec<[f64; 4]> = o.masks.iter().map(|m| m.map(|v| v / d.factor as f64)).collect();
     let in_mask = |p: &(f64, f64)| masks.iter().any(|m| p.0 >= m[0] && p.0 < m[0] + m[2] && p.1 >= m[1] && p.1 < m[1] + m[3]);
+    let outside = |p: &(f64, f64)| circle.is_some_and(|c| (p.0 - c.cx).hypot(p.1 - c.cy) >= 0.95 * c.r);
     let mut heads_all: Vec<Vec<(f64, f64)>> = vec![];
     let mut stack = vec![0u8; w * h];
-    let mut raw_max = vec![0u8; w * h];
-    let mut last_raw = vec![];
     let mut last_used = 0;
-    let mut masked = 0;
-    let batch = 12;
+    let (mut masked, mut out_c) = (0, 0);
     let mut prev: Option<(usize, Vec<u8>)> = None;
     let mut i = 0;
     while i < frames.len() {
@@ -186,8 +383,6 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         for (gk, hk) in g.iter().zip(&hp) {
             if let Some(hk) = hk {
                 stack.par_iter_mut().zip(hk.par_iter()).for_each(|(s, v)| *s = (*s).max(*v));
-                raw_max.par_iter_mut().zip(gk.1.par_iter()).for_each(|(s, v)| *s = (*s).max(*v));
-                last_raw = gk.1.clone();
                 last_used = gk.0;
             }
         }
@@ -204,11 +399,14 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
             let n0 = v.len();
             v.retain(|p| !in_mask(p));
             masked += n0 - v.len();
+            let n1 = v.len();
+            v.retain(|p| !outside(p));
+            out_c += n1 - v.len();
             heads_all.push(v);
         }
         prev = all.pop();
         i = j;
-        progress(0.2 + 0.8 * i as f32 / frames.len() as f32);
+        progress(0.35 + 0.65 * i as f32 / frames.len() as f32);
     }
     // a spot that shows a head in more than 30 % of the differences is not a moving star
     let cell = (4.0 * d.side / 1024.0).max(4.0);
@@ -234,8 +432,22 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         v.retain(|p| !is_static(p));
         stat += n0 - v.len();
     }
-    let new_in_max = raw_max.iter().zip(&last_raw).filter(|(a, b)| **a as i32 - **b as i32 > 25).count() as f64 / raw_max.len() as f64;
-    Ok(Scan { heads: heads_all, means, dropped, masked_heads: masked, static_heads: stat, w, h, stack, new_in_max, last_used })
+    Ok(Scan {
+        heads: heads_all,
+        means,
+        dropped,
+        rules,
+        masked_heads: masked,
+        static_heads: stat,
+        outside_heads: out_c,
+        circle,
+        w,
+        h,
+        stack,
+        builds_up,
+        leave_share,
+        last_used,
+    })
 }
 
 /// For each query point, the nearest point of `b` closer than `c` (index), by a grid of cell size c.
@@ -354,21 +566,63 @@ pub struct TrackFit {
 const OPTS: lm::Opts = lm::Opts { soft_l1: Some(2.0), jac_scale: false };
 
 /// soft_l1 fits (f_scale 2 px) from each start; the lowest cost wins.
+/// Parameters held fixed in a fit: the lens centre (fisheye) and the turn per pair.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Hold {
+    pub center: Option<(f64, f64)>,
+    pub turn: Option<f64>,
+}
+
+impl Hold {
+    /// Indices of the free parameters in the full vector.
+    fn free(&self, m: Model, n: usize) -> Vec<usize> {
+        (0..n)
+            .filter(|&i| {
+                let fish = matches!(m, Model::Fisheye(_));
+                !(fish && self.center.is_some() && i < 2) && !(self.turn.is_some() && i == n - 1)
+            })
+            .collect()
+    }
+    fn expand(&self, m: Model, full0: &[f64], free: &[usize], q: &[f64]) -> Vec<f64> {
+        let mut x = full0.to_vec();
+        if let (Model::Fisheye(_), Some(c)) = (m, self.center) {
+            x[0] = c.0;
+            x[1] = c.1;
+        }
+        if let Some(a) = self.turn {
+            let n = x.len();
+            x[n - 1] = a;
+        }
+        for (k, &i) in free.iter().enumerate() {
+            x[i] = q[k];
+        }
+        x
+    }
+}
+
 pub fn fit_from(p: &[[f64; 4]], m: Model, starts: &[Vec<f64>]) -> Result<TrackFit, String> {
+    fit_held(p, m, Hold::default(), starts)
+}
+
+/// soft_l1 fits from each start (full parameter vectors) with the held parameters fixed; the lowest cost wins.
+pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Result<TrackFit, String> {
     if p.len() < 20 {
         return Err(format!("only {} head pairs were found; the fit needs at least 20", p.len()));
     }
-    let f = |q: &[f64]| residuals(q, p, m);
-    let (cost, r) = starts
+    let n = starts[0].len();
+    let free = hold.free(m, n);
+    let (cost, x, r) = starts
         .par_iter()
         .map(|x0| {
-            let r = lm::solve_opts(f, x0, OPTS);
-            (lm::robust_cost(&r.fun, &OPTS), r)
+            let f = |q: &[f64]| residuals(&hold.expand(m, x0, &free, q), p, m);
+            let q0: Vec<f64> = free.iter().map(|&i| x0[i]).collect();
+            let r = lm::solve_opts(f, &q0, OPTS);
+            (lm::robust_cost(&r.fun, &OPTS), hold.expand(m, x0, &free, &r.x), r)
         })
-        .filter(|(c, _)| c.is_finite())
+        .filter(|(c, _, _)| c.is_finite())
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .ok_or("the fit did not converge")?;
-    let (cam, s, u, w, a) = m.unpack(&r.x);
+    let (cam, s, u, w, a) = m.unpack(&x);
     let e: Vec<f64> = r.fun.chunks(2).map(|c| c[0].hypot(c[1])).collect();
     Ok(TrackFit {
         cam,
@@ -379,7 +633,7 @@ pub fn fit_from(p: &[[f64; 4]], m: Model, starts: &[Vec<f64>]) -> Result<TrackFi
         pairs: p.len(),
         cost,
         nfev: r.nfev,
-        q: r.x.clone(),
+        q: x,
         median_px: percentile(&e, 50.0),
         p75_px: percentile(&e, 75.0),
         p90_px: percentile(&e, 90.0),
@@ -389,18 +643,39 @@ pub fn fit_from(p: &[[f64; 4]], m: Model, starts: &[Vec<f64>]) -> Result<TrackFi
 
 /// The grid of starts: u = 30, 50, 70 deg, w every 45 deg, a = +/-0.01; fisheye lens at the frame centre.
 pub fn fit(p: &[[f64; 4]], w: usize, h: usize, m: Model) -> Result<TrackFit, String> {
+    fit_circle(p, w, h, m, None, Hold::default())
+}
+
+/// The grid of starts, with the lens centre at the image circle and its edge at 90 deg when the circle is known.
+pub fn fit_circle(p: &[[f64; 4]], w: usize, h: usize, m: Model, circle: Option<(f64, f64, f64)>, hold: Hold) -> Result<TrackFit, String> {
     let mut starts = vec![];
     for u0 in [30.0f64, 50.0, 70.0] {
         for w0 in (0..8).map(|i| i as f64 * 45.0) {
             for a0 in [0.01, -0.01] {
                 starts.push(match m {
                     Model::Equirect(_) => vec![u0.to_radians(), w0.to_radians(), a0],
-                    Model::Fisheye(l) => vec![w as f64 / 2.0, h as f64 / 2.0, (w.min(h) as f64 / 2.0) / l.fwd(PI / 2.0), u0.to_radians(), w0.to_radians(), a0],
+                    Model::Fisheye(l) => match circle {
+                        Some((cx, cy, r)) => vec![cx, cy, r / l.fwd(PI / 2.0), u0.to_radians(), w0.to_radians(), a0],
+                        None => vec![w as f64 / 2.0, h as f64 / 2.0, (w.min(h) as f64 / 2.0) / l.fwd(PI / 2.0), u0.to_radians(), w0.to_radians(), a0],
+                    },
                 });
             }
         }
     }
-    fit_from(p, m, &starts)
+    if let Some(a) = hold.turn {
+        // a held turn has a known size but either sign
+        for s in starts.iter_mut().skip(1).step_by(2) {
+            let n = s.len();
+            s[n - 1] = -a;
+        }
+        let pos = fit_held(p, m, Hold { turn: Some(a.abs()), ..hold }, &starts.iter().step_by(2).cloned().collect::<Vec<_>>());
+        let neg = fit_held(p, m, Hold { turn: Some(-a.abs()), ..hold }, &starts.iter().skip(1).step_by(2).cloned().collect::<Vec<_>>());
+        return match (pos, neg) {
+            (Ok(x), Ok(y)) => Ok(if x.cost <= y.cost { x } else { y }),
+            (x, y) => x.or(y),
+        };
+    }
+    fit_held(p, m, hold, &starts)
 }
 
 /// One fisheye lens model fitted to the pairs.
@@ -415,9 +690,9 @@ pub struct LensFit {
 /// Fits the lens models: the equidistant model from the grid of starts, the others from the equidistant fit with
 /// the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2, -0.2 rad. `only`: that model (and the
 /// equidistant one it starts from); None: all four. Returns the fits and the index of the lowest median miss.
-pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>) -> Result<(Vec<LensFit>, usize), String> {
-    let eqd = fit(p, w, h, Model::Fisheye(Lens::Equidistant))?;
-    let half = w.min(h) as f64 / 2.0;
+pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle: Option<(f64, f64, f64)>, hold: Hold) -> Result<(Vec<LensFit>, usize), String> {
+    let eqd = fit_circle(p, w, h, Model::Fisheye(Lens::Equidistant), circle, hold)?;
+    let half = circle.map_or(w.min(h) as f64 / 2.0, |c| c.2);
     let models: Vec<Lens> = match only {
         None => Lens::ALL.to_vec(),
         Some(Lens::Equidistant) => vec![Lens::Equidistant],
@@ -430,9 +705,9 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>) -> Res
         let f = if l == Lens::Equidistant {
             eqd.clone()
         } else {
-            let k0 = half / l.fwd(87f64.to_radians());
+            let k0 = half / l.fwd(if circle.is_some() { PI / 2.0 } else { 87f64.to_radians() });
             let starts: Vec<Vec<f64>> = [0.0, 0.2, -0.2].iter().map(|du| vec![c0.cx, c0.cy, k0, eqd.u + du, eqd.w, eqd.a]).collect();
-            fit_from(p, Model::Fisheye(l), &starts)?
+            fit_held(p, Model::Fisheye(l), Hold { turn: hold.turn.map(|_| eqd.a), ..hold }, &starts)?
         };
         let bw = half / 16.0;
         let by_radius = (0..16)
@@ -452,14 +727,14 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>) -> Res
 
 /// Bootstrap of the rotation axis: `n` resamples of the pairs (drawn with replacement, fixed seed), each fitted again
 /// from the best fit with the same camera model (lens centre, scale and pole refitted). Returns the axis of each resample.
-pub fn bootstrap_axes(p: &[[f64; 4]], m: Model, q: &[f64], n: usize, seed: u64) -> Vec<V3> {
+pub fn bootstrap_axes(p: &[[f64; 4]], m: Model, hold: Hold, q: &[f64], n: usize, seed: u64) -> Vec<V3> {
     let mut rng = crate::slope::NpRng::new(seed);
     let draws: Vec<Vec<usize>> = (0..n).map(|_| (0..p.len()).map(|_| ((rng.uniform(0.0, 1.0) * p.len() as f64) as usize).min(p.len() - 1)).collect()).collect();
     draws
         .par_iter()
         .filter_map(|idx| {
             let sample: Vec<[f64; 4]> = idx.iter().map(|&i| p[i]).collect();
-            fit_from(&sample, m, &[q.to_vec()]).ok().map(|f| f.s)
+            fit_held(&sample, m, hold, &[q.to_vec()]).ok().map(|f| f.s)
         })
         .collect()
 }
@@ -663,7 +938,7 @@ mod tests {
         let f = fit(&p, w, h, Model::Fisheye(Lens::Equidistant)).unwrap();
         let sky = crate::sky::Sky::new(&f.cam, f.s, Some(f.a), None, 1.45);
         assert_eq!(sky.south, Some(true));
-        let boot = bootstrap_axes(&p, Model::Fisheye(Lens::Equidistant), &f.q, 10, 7);
+        let boot = bootstrap_axes(&p, Model::Fisheye(Lens::Equidistant), Hold::default(), &f.q, 10, 7);
         let est = crate::sky::LatEstimate::new(f.s, sky.south, &boot, String::new());
         assert!((est.deg - lat).abs() < 0.5, "latitude {} sd {}", est.deg, est.sd_deg);
         assert!(est.sd_deg.is_finite() && est.sd_deg < 0.5, "sd {}", est.sd_deg);
