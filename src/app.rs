@@ -33,11 +33,12 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Results, Input, Pano, Cel, Resid, Lens, Gaps, Slopes }
+enum Tab { Results, Input, Stack, Pano, Cel, Resid, Lens, Gaps, Slopes }
 
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Results, "Results"),
     (Tab::Input, "Input + circles"),
+    (Tab::Stack, "Star trails, stacked here"),
     (Tab::Pano, "360 frame"),
     (Tab::Cel, "Declination layout"),
     (Tab::Resid, "Residuals"),
@@ -56,10 +57,9 @@ enum Msg {
 #[derive(Default)]
 struct Tex {
     input: Option<TextureHandle>,
+    stack: Option<TextureHandle>,
     pano: Option<TextureHandle>,
-    pano_c: Option<TextureHandle>,
     cel: Option<TextureHandle>,
-    cel_c: Option<TextureHandle>,
 }
 
 struct App {
@@ -67,6 +67,8 @@ struct App {
     kind: Option<Kind>,
     lens: Option<Lens>,
     dec_top: String,
+    masks: String,
+    frame_range: String,
     lat: String,
     size: String,
     step: String,
@@ -86,6 +88,7 @@ struct App {
     picker: Option<Receiver<(u8, PathBuf)>>,
     /// Scroll offset to apply once to the results page.
     results_scroll: Option<f32>,
+    play: Option<crate::play_ui::Play>,
 }
 
 impl Default for App {
@@ -95,6 +98,8 @@ impl Default for App {
             kind: None,
             lens: None,
             dec_top: String::new(),
+            masks: String::new(),
+            frame_range: String::new(),
             lat: String::new(),
             size: "3200x1600".into(),
             step: "5".into(),
@@ -113,6 +118,7 @@ impl Default for App {
             circles: true,
             picker: None,
             results_scroll: None,
+            play: None,
         }
     }
 }
@@ -142,11 +148,15 @@ fn texture(ctx: &egui::Context, name: &str, img: &image::RgbImage) -> TextureHan
 }
 
 /// Image scaled to fit the space left, aspect kept.
-fn show_image(ui: &mut egui::Ui, t: &TextureHandle) {
+/// Image scaled into `max`, centred across; returns where it was drawn.
+fn show_image(ui: &mut egui::Ui, t: &TextureHandle, max: egui::Vec2) -> egui::Rect {
     let [w, h] = t.size();
-    let av = ui.available_size();
-    let s = (av.x / w as f32).min(av.y / h as f32).max(0.01);
-    ui.centered_and_justified(|ui| ui.image((t.id(), egui::vec2(w as f32 * s, h as f32 * s))));
+    let s = (max.x / w as f32).min(max.y / h as f32).max(0.01);
+    let size = egui::vec2(w as f32 * s, h as f32 * s);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(max.x, size.y), egui::Sense::hover());
+    let r = egui::Rect::from_center_size(rect.center(), size);
+    ui.painter().image(t.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    r
 }
 
 impl App {
@@ -164,6 +174,8 @@ impl App {
             center: pair(&self.center, ',', "centre")?,
             lens: self.lens,
             dec_top: num(&self.dec_top, "top declination")?,
+            masks: star_trails::pipeline::parse_masks(&self.masks)?,
+            frames: star_trails::pipeline::parse_range(&self.frame_range)?,
             credit: self.credit.clone(),
         })
     }
@@ -188,6 +200,7 @@ impl App {
         self.tx = Some(tx.clone());
         self.busy = true;
         self.result = None;
+        self.play = None;
         self.tex = Tex::default();
         self.log += &format!("Run: {}\n", self.input);
         let path = PathBuf::from(self.input.trim());
@@ -237,12 +250,12 @@ impl App {
                 Msg::Done(a) => {
                     self.log += &star_trails::results::text(&a, false, false);
                     self.tab = Tab::Results;
+                    self.play = Some(crate::play_ui::Play::new(star_trails::playback::Player::new(&a), a.view_frame, ctx));
                     self.tex = Tex {
-                        input: Some(texture(ctx, "input", &a.input_circles)),
+                        input: Some(texture(ctx, "input", &a.input_img)),
+                        stack: a.stack.as_ref().map(|s| texture(ctx, "stack", s)),
                         pano: Some(texture(ctx, "pano", &a.pano)),
-                        pano_c: Some(texture(ctx, "pano_c", &a.pano_circles)),
                         cel: Some(texture(ctx, "cel", &a.cel)),
-                        cel_c: Some(texture(ctx, "cel_c", &a.cel_circles)),
                     };
                     self.result = Some(a);
                     done = true;
@@ -325,6 +338,8 @@ impl App {
             field(ui, "Output size", &mut self.size, "W x H");
             field(ui, "Pair step (frames)", &mut self.step, "5");
             field(ui, "Top declination (deg)", &mut self.dec_top, "blank: top of the covered sky");
+            field(ui, "Masks x,y,w,h", &mut self.masks, "regions to ignore, ';' between; blank: none");
+            field(ui, "Frames", &mut self.frame_range, "first..last, e.g. 10..300; blank: all");
             field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
             field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");
             let r = ui.label("Footage credit");
@@ -359,6 +374,34 @@ impl App {
         Plot::new("resid").x_axis_label(format!("residual ({})", a.resid_unit)).y_axis_label("share of pairs").legend(Legend::default()).show(ui, |p| {
             p.bar_chart(BarChart::new("residual", bars).color(BLUE));
         });
+    }
+
+    /// One of the three views: the still of the analysis, or the playback frame, with the overlay and the controls.
+    fn view_tab(&mut self, ui: &mut egui::Ui, view: star_trails::playback::View) {
+        use star_trails::playback::View;
+        let ctx = ui.ctx().clone();
+        if let Some(p) = &mut self.play {
+            p.tick(&ctx, view);
+        }
+        let still = match view {
+            View::Input => self.tex.input.clone(),
+            View::Pano => self.tex.pano.clone(),
+            View::Cel => self.tex.cel.clone(),
+        };
+        let multi = self.result.as_ref().is_some_and(|a| a.frame_paths.len() > 1);
+        let ctrl = if multi { 64.0 } else { 0.0 };
+        let max = egui::vec2(ui.available_width(), (ui.available_height() - ctrl).max(50.0));
+        let tex = self.play.as_ref().and_then(|p| p.texture(view).cloned()).or(still);
+        if let Some(t) = tex {
+            let r = show_image(ui, &t, max);
+            if let Some(p) = &self.play {
+                p.overlay(ui, r, view, self.circles);
+            }
+        }
+        if let (Some(p), true) = (&mut self.play, multi) {
+            ui.separator();
+            p.controls(ui);
+        }
     }
 
     fn results_tab(&mut self, ui: &mut egui::Ui) {
@@ -532,7 +575,7 @@ impl eframe::App for App {
                 for (t, l) in TABS {
                     ui.selectable_value(&mut self.tab, t, l);
                 }
-                if matches!(self.tab, Tab::Pano | Tab::Cel) {
+                if matches!(self.tab, Tab::Input | Tab::Stack | Tab::Pano | Tab::Cel) {
                     ui.separator();
                     ui.checkbox(&mut self.circles, "circles of fixed declination");
                 }
@@ -544,16 +587,20 @@ impl eframe::App for App {
                 });
                 return;
             }
-            let t = &self.tex;
             match self.tab {
-                Tab::Input => {
-                    if let Some(x) = &t.input { show_image(ui, x) }
-                }
-                Tab::Pano => {
-                    if let Some(x) = if self.circles { &t.pano_c } else { &t.pano } { show_image(ui, x) }
-                }
-                Tab::Cel => {
-                    if let Some(x) = if self.circles { &t.cel_c } else { &t.cel } { show_image(ui, x) }
+                Tab::Input => self.view_tab(ui, star_trails::playback::View::Input),
+                Tab::Pano => self.view_tab(ui, star_trails::playback::View::Pano),
+                Tab::Cel => self.view_tab(ui, star_trails::playback::View::Cel),
+                Tab::Stack => {
+                    if let Some(x) = self.tex.stack.clone() {
+                        ui.label(RichText::new("Per-pixel maximum of each used frame minus its local mean: the trails, built here from the footage.").color(GREY));
+                        let r = show_image(ui, &x, ui.available_size());
+                        if let Some(p) = &self.play {
+                            p.overlay(ui, r, star_trails::playback::View::Input, self.circles);
+                        }
+                    } else {
+                        ui.label("A stack is built for video input.");
+                    }
                 }
                 Tab::Resid => self.hist(ui),
                 Tab::Lens => self.lens_tab(ui),
@@ -602,6 +649,33 @@ mod tests {
             h.state_mut().tab = tab;
             h.step();
             h.step();
+            h.step();
+            h.render().unwrap().save(dir.join(name)).unwrap();
+        }
+        if h.state().tex.stack.is_some() {
+            h.state_mut().tab = Tab::Stack;
+            h.step();
+            h.step();
+            h.render().unwrap().save(dir.join("gui_stack.png")).unwrap();
+        }
+        // playback stills: a raw frame with the heads, then the trails building up in the declination layout
+        for (tab, trails, name) in [(Tab::Input, false, "gui_playback.png"), (Tab::Cel, true, "gui_playback_trails.png")] {
+            let view = if tab == Tab::Input { star_trails::playback::View::Input } else { star_trails::playback::View::Cel };
+            {
+                let s = h.state_mut();
+                s.tab = tab;
+                let p = s.play.as_mut().unwrap();
+                p.active = true;
+                p.trails = trails;
+                p.to_middle();
+            }
+            for _ in 0..600 {
+                h.step();
+                if h.state().play.as_ref().unwrap().shown(view) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             h.step();
             h.render().unwrap().save(dir.join(name)).unwrap();
         }

@@ -182,6 +182,7 @@ In this layout a star that keeps a fixed declination draws a level line.</p>
 <pre>v = cos(p) S + sin(p) (cos(h) e1 + sin(h) e2),   p = dec + 90 deg
 e1 = zenith made perpendicular to S,   e2 = S x e1</pre>
 {f3}{f4}
+{stack_sec}
 
 <h2>Slope test</h2>
 <p>The last frame is laid out by declination at {lw} x {lh} px ({dx:.4} deg per px across, {dy:.4} deg per px up). The structure tensor gives the direction of the trails at each pixel.
@@ -210,6 +211,16 @@ In the fixed sky every star keeps its declination. In the drift sky the declinat
         f2 = fig(2, "360 frame with circles of fixed declination"),
         f3 = fig(3, "Declination layout"),
         f4 = fig(4, "Declination layout with circles of fixed declination"),
+        stack_sec = if imgs.len() > 6 {
+            format!(
+                "<h2>Star trails, stacked here</h2><p>Trails: {}. The stack is the per-pixel maximum of each used frame minus its local mean, so sky glow and clouds fade and the star paths remain.</p>{}{}",
+                esc(&a.trails.as_ref().map_or(String::new(), |t| t.text())),
+                fig(5, "Star trails, stacked here"),
+                fig(6, "Stack with circles of fixed declination")
+            )
+        } else {
+            String::new()
+        },
         top = a.sky.dec_top,
         lw = s.layout_w,
         lh = s.layout_h,

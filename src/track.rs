@@ -73,35 +73,169 @@ pub fn box_down(g: &[u8], w: usize, h: usize, f: usize) -> (usize, usize, Vec<u8
     (ow, oh, out)
 }
 
-/// Heads of every consecutive frame pair, in detection-grid pixels. Frames are decoded in parallel batches.
-pub fn all_heads(frames: &[PathBuf], d: &Detect, progress: &(dyn Fn(f32) + Sync)) -> Result<Vec<Vec<(f64, f64)>>, String> {
-    let mut out = vec![];
+/// Options of the frame scan.
+#[derive(Clone, Debug, Default)]
+pub struct ScanOpts {
+    /// Regions to ignore, (x, y, w, h) in frame pixels.
+    pub masks: Vec<[f64; 4]>,
+}
+
+/// Result of the frame scan, in detection-grid pixels.
+pub struct Scan {
+    /// Heads of difference k (frames k and k + 1); empty when either frame was dropped.
+    pub heads: Vec<Vec<(f64, f64)>>,
+    /// Mean gray level of each frame.
+    pub means: Vec<f64>,
+    /// Frames left out of head detection and of the stack (sudden brightness change, too bright, or saturated).
+    pub dropped: Vec<usize>,
+    pub masked_heads: usize,
+    /// Heads at a spot that keeps showing a head in many frames (captions, blinking lights).
+    pub static_heads: usize,
+    pub w: usize,
+    pub h: usize,
+    /// Per-pixel maximum over the used frames of (frame - local mean), clipped at 0: the trails built here.
+    pub stack: Vec<u8>,
+    /// Share of pixels where the plain maximum over the used frames is brighter than the last used frame by
+    /// more than 25 gray levels: near 0 when the footage builds up its own trails.
+    pub new_in_max: f64,
+    pub last_used: usize,
+}
+
+/// Frame minus its local mean (box of side 2r + 1), clipped at 0.
+pub fn highpass(g: &[u8], w: usize, h: usize, r: usize) -> Vec<u8> {
+    let mut ii = vec![0u64; (w + 1) * (h + 1)];
+    for y in 0..h {
+        let mut row = 0u64;
+        for x in 0..w {
+            row += g[y * w + x] as u64;
+            ii[(y + 1) * (w + 1) + x + 1] = ii[y * (w + 1) + x + 1] + row;
+        }
+    }
+    let mut out = vec![0u8; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, o)| {
+        let (y0, y1) = (y.saturating_sub(r), (y + r + 1).min(h));
+        for (x, v) in o.iter_mut().enumerate() {
+            let (x0, x1) = (x.saturating_sub(r), (x + r + 1).min(w));
+            let sum = ii[y1 * (w + 1) + x1] + ii[y0 * (w + 1) + x0] - ii[y0 * (w + 1) + x1] - ii[y1 * (w + 1) + x0];
+            let mean = sum as f64 / ((y1 - y0) * (x1 - x0)) as f64;
+            *v = (g[y * w + x] as f64 - mean).clamp(0.0, 255.0) as u8;
+        }
+    });
+    out
+}
+
+/// Frames to drop: a sudden brightness change against the frame before, a mean far above the clip's median
+/// (dawn, daylight, moon in the lens), or more than 20 % of the pixels saturated.
+pub fn bright_frames(means: &[f64], saturated: &[f64]) -> Vec<usize> {
+    let n = means.len();
+    if n < 3 {
+        return vec![];
+    }
+    let jumps: Vec<f64> = (1..n).map(|i| (means[i] - means[i - 1]).abs()).collect();
+    let jm = percentile(&jumps, 50.0);
+    let jmad = percentile(&jumps.iter().map(|j| (j - jm).abs()).collect::<Vec<_>>(), 50.0);
+    let mm = percentile(means, 50.0);
+    let mmad = percentile(&means.iter().map(|m| (m - mm).abs()).collect::<Vec<_>>(), 50.0);
+    (0..n)
+        .filter(|&i| {
+            let jump = i > 0 && jumps[i - 1] > (jm + 8.0 * jmad).max(2.0);
+            let level = means[i] > mm + (6.0 * mmad).max(20.0);
+            jump || level || saturated[i] > 0.2
+        })
+        .collect()
+}
+
+/// Reads every frame twice: first the brightness of each frame, then the heads of each consecutive pair of used
+/// frames and the high-pass trail stack. Frames are decoded in parallel batches at the detection grid.
+pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32) + Sync)) -> Result<Scan, String> {
+    let load = |p: &PathBuf| load_gray(p).map(|(w, h, g)| box_down(&g, w, h, d.factor));
+    let stats: Vec<(usize, usize, f64, f64)> = frames
+        .par_iter()
+        .map(|p| {
+            load(p).map(|(w, h, g)| {
+                let n = g.len() as f64;
+                (w, h, g.iter().map(|&v| v as f64).sum::<f64>() / n, g.iter().filter(|&&v| v >= 250).count() as f64 / n)
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let (w, h) = (stats[0].0, stats[0].1);
+    if stats.iter().any(|s| (s.0, s.1) != (w, h)) {
+        return Err("the frames do not all have the same size".into());
+    }
+    progress(0.2);
+    let means: Vec<f64> = stats.iter().map(|s| s.2).collect();
+    let sat: Vec<f64> = stats.iter().map(|s| s.3).collect();
+    let dropped = bright_frames(&means, &sat);
+    let used: Vec<bool> = (0..frames.len()).map(|i| !dropped.contains(&i)).collect();
+    let r = ((6.0 * d.side / 1024.0).round() as usize).max(2);
+    let masks: Vec<[f64; 4]> = o.masks.iter().map(|m| m.map(|v| v / d.factor as f64)).collect();
+    let in_mask = |p: &(f64, f64)| masks.iter().any(|m| p.0 >= m[0] && p.0 < m[0] + m[2] && p.1 >= m[1] && p.1 < m[1] + m[3]);
+    let mut heads_all: Vec<Vec<(f64, f64)>> = vec![];
+    let mut stack = vec![0u8; w * h];
+    let mut raw_max = vec![0u8; w * h];
+    let mut last_raw = vec![];
+    let mut last_used = 0;
+    let mut masked = 0;
     let batch = 12;
-    let mut prev: Option<(usize, usize, Vec<u8>)> = None;
+    let mut prev: Option<(usize, Vec<u8>)> = None;
     let mut i = 0;
     while i < frames.len() {
         let j = (i + batch).min(frames.len());
-        let g: Vec<(usize, usize, Vec<u8>)> = frames[i..j]
-            .par_iter()
-            .map(|p| load_gray(p).map(|(w, h, g)| box_down(&g, w, h, d.factor)))
-            .collect::<Result<_, _>>()?;
+        let g: Vec<(usize, Vec<u8>)> = (i..j).into_par_iter().map(|k| load(&frames[k]).map(|f| (k, f.2))).collect::<Result<_, _>>()?;
+        let hp: Vec<Option<Vec<u8>>> = g.par_iter().map(|(k, f)| used[*k].then(|| highpass(f, w, h, r))).collect();
+        for (gk, hk) in g.iter().zip(&hp) {
+            if let Some(hk) = hk {
+                stack.par_iter_mut().zip(hk.par_iter()).for_each(|(s, v)| *s = (*s).max(*v));
+                raw_max.par_iter_mut().zip(gk.1.par_iter()).for_each(|(s, v)| *s = (*s).max(*v));
+                last_raw = gk.1.clone();
+                last_used = gk.0;
+            }
+        }
         let mut all = vec![];
         if let Some(p) = prev.take() {
             all.push(p);
         }
         all.extend(g);
-        for f in &all[1..] {
-            if (f.0, f.1) != (all[0].0, all[0].1) {
-                return Err("the frames do not all have the same size".into());
-            }
+        let hs: Vec<Vec<(f64, f64)>> = all
+            .par_windows(2)
+            .map(|p| if used[p[0].0] && used[p[1].0] { heads(&p[0].1, &p[1].1, w, h, d) } else { vec![] })
+            .collect();
+        for mut v in hs {
+            let n0 = v.len();
+            v.retain(|p| !in_mask(p));
+            masked += n0 - v.len();
+            heads_all.push(v);
         }
-        let hs: Vec<Vec<(f64, f64)>> = all.par_windows(2).map(|p| heads(&p[0].2, &p[1].2, p[0].0, p[0].1, d)).collect();
-        out.extend(hs);
         prev = all.pop();
         i = j;
-        progress(i as f32 / frames.len() as f32);
+        progress(0.2 + 0.8 * i as f32 / frames.len() as f32);
     }
-    Ok(out)
+    // a spot that shows a head in more than 30 % of the differences is not a moving star
+    let cell = (4.0 * d.side / 1024.0).max(4.0);
+    let mut count: std::collections::HashMap<(i64, i64), usize> = Default::default();
+    for v in &heads_all {
+        let mut seen = std::collections::HashSet::new();
+        for p in v {
+            let c = ((p.0 / cell).floor() as i64, (p.1 / cell).floor() as i64);
+            if seen.insert(c) {
+                *count.entry(c).or_default() += 1;
+            }
+        }
+    }
+    let busy = heads_all.iter().filter(|v| !v.is_empty()).count();
+    let lim = (busy as f64 * 0.3).max(10.0) as usize;
+    let is_static = |p: &(f64, f64)| {
+        let c = ((p.0 / cell).floor() as i64, (p.1 / cell).floor() as i64);
+        (-1..=1).any(|dy| (-1..=1).any(|dx| count.get(&(c.0 + dx, c.1 + dy)).is_some_and(|&n| n > lim)))
+    };
+    let mut stat = 0;
+    for v in heads_all.iter_mut() {
+        let n0 = v.len();
+        v.retain(|p| !is_static(p));
+        stat += n0 - v.len();
+    }
+    let new_in_max = raw_max.iter().zip(&last_raw).filter(|(a, b)| **a as i32 - **b as i32 > 25).count() as f64 / raw_max.len() as f64;
+    Ok(Scan { heads: heads_all, means, dropped, masked_heads: masked, static_heads: stat, w, h, stack, new_in_max, last_used })
 }
 
 /// For each query point, the nearest point of `b` closer than `c` (index), by a grid of cell size c.
@@ -533,5 +667,26 @@ mod tests {
         let est = crate::sky::LatEstimate::new(f.s, sky.south, &boot, String::new());
         assert!((est.deg - lat).abs() < 0.5, "latitude {} sd {}", est.deg, est.sd_deg);
         assert!(est.sd_deg.is_finite() && est.sd_deg < 0.5, "sd {}", est.sd_deg);
+    }
+
+    /// Northern sky on a wide (non-square) fisheye frame: the fixed control sky fits one rotation at every gap.
+    #[test]
+    fn northern_controls_on_a_wide_frame() {
+        let (h, gaps) = (900usize, [5usize, 30, 90]);
+        let cam = Fisheye { cx: 610.0, cy: 440.0, k: 300.0, model: Lens::Equisolid };
+        let pa = (90.0f64 - 32.0).to_radians();
+        let ncp = [pa.sin() * 2.0f64.cos(), pa.sin() * 2.0f64.sin(), pa.cos()];
+        // the sky turns by a negative angle about the north celestial pole
+        let a5 = -0.0125;
+        let q = vec![cam.cx, cam.cy, cam.k, ncp[2].acos(), ncp[1].atan2(ncp[0]), a5];
+        let lim = cam.theta_at(h as f64 / 2.0);
+        let sky = crate::sky::Sky::new(&Cam::Fisheye(cam), ncp, Some(a5), None, lim);
+        assert_eq!(sky.south, Some(false));
+        let om = a5 / 5.0 * crate::camera::dot(ncp, sky.pole).signum();
+        let heads = crate::slope::track_heads(&Cam::Fisheye(cam), &sky, om, 231, 0.0);
+        for g in gaps {
+            let r = gap_test(&heads, Model::Fisheye(Lens::Equisolid), &q, a5.abs() / 5.0, g, 40.0 * h as f64 / 2048.0).unwrap();
+            assert!(r.median_px < 0.05 && r.matched > 0.9, "gap {g}: {r:?}");
+        }
     }
 }

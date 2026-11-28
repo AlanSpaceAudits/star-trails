@@ -57,12 +57,16 @@ pub struct Opts {
     pub lens: Option<Lens>,
     /// Declination at the top of the layouts; None: the top of the covered sky, rounded up to 10 deg.
     pub dec_top: Option<f64>,
+    /// Regions to ignore, (x, y, w, h) in frame pixels.
+    pub masks: Vec<[f64; 4]>,
+    /// Frames to use, first and last, counted from 1.
+    pub frames: Option<(usize, usize)>,
     pub credit: String,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: 5, fov: None, center: None, lens: None, dec_top: None, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: 5, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, credit: String::new() }
     }
 }
 
@@ -129,6 +133,42 @@ pub struct Analysis {
     pub pano_circles: RgbImage,
     pub cel: RgbImage,
     pub cel_circles: RgbImage,
+    /// Frames of the clip in the range used, which of them went into the analysis, and the frame shown by default.
+    pub frame_paths: Vec<PathBuf>,
+    pub used: Vec<bool>,
+    pub view_frame: usize,
+    /// Heads of each frame difference (detection grid).
+    pub heads: Vec<Vec<(f64, f64)>>,
+    pub masked_heads: usize,
+    pub static_heads: usize,
+    pub masks: Vec<[f64; 4]>,
+    pub range_note: Option<String>,
+    pub trails: Option<Trails>,
+    /// The trail image built here (high-pass maximum over the used frames), detection-grid size.
+    pub stack: Option<RgbImage>,
+    pub stack_circles: Option<RgbImage>,
+    /// Temporary folder of a decoded video; kept while the analysis is in use (playback reads from it).
+    pub tmp: Option<std::sync::Arc<TempDir>>,
+}
+
+/// Where the trails of the trail views and the slope test come from.
+#[derive(Clone, Debug, Serialize)]
+pub struct Trails {
+    /// True: built here by stacking; false: already in the footage (the last used frame).
+    pub built: bool,
+    pub frames: usize,
+    /// Share of pixels where the maximum over the used frames is brighter than the last used frame by more than 25.
+    pub new_in_max: f64,
+}
+
+impl Trails {
+    pub fn text(&self) -> String {
+        if self.built {
+            format!("built by stacking {} frames", sep(self.frames))
+        } else {
+            "already in the footage (the last frame used)".to_string()
+        }
+    }
 }
 
 fn ext_of(p: &Path) -> String {
@@ -177,7 +217,7 @@ fn is_equirect(w: usize, h: usize) -> bool {
     (w as f64 / h as f64 - 2.0).abs() < 0.02
 }
 
-struct TempDir(PathBuf);
+pub struct TempDir(PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -186,30 +226,58 @@ impl Drop for TempDir {
 
 pub type Progress<'a> = &'a (dyn Fn(&str, f32) + Sync);
 
+/// Camera with its pixel scale multiplied by `f` (for an image of a different size).
+pub fn scale_cam(cam: &Cam, f: f64, w: usize, h: usize) -> Cam {
+    match *cam {
+        Cam::Fisheye(c) => Cam::Fisheye(Fisheye { cx: c.cx * f, cy: c.cy * f, k: c.k * f, model: c.model }),
+        Cam::Equirect(_) => Cam::Equirect(Equirect { w, h }),
+    }
+}
+
+/// Gray image stretched so the 99.9th percentile maps to 255, as RGB.
+fn stretch(g: &[u8], w: usize, h: usize) -> (Vec<u8>, RgbImage) {
+    let mut s: Vec<u8> = g.iter().copied().filter(|&v| v > 0).collect();
+    let top = if s.is_empty() {
+        1.0
+    } else {
+        let i = ((s.len() - 1) as f64 * 0.999) as usize;
+        *s.select_nth_unstable(i).1 as f64
+    };
+    let gain = 255.0 / top.max(8.0);
+    let gs: Vec<u8> = g.iter().map(|&v| (v as f64 * gain).min(255.0) as u8).collect();
+    let rgb = RgbImage::from_raw(w as u32, h as u32, gs.iter().flat_map(|&v| [v, v, v]).collect()).unwrap();
+    (gs, rgb)
+}
+
 pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, String> {
     let mut notes = vec![];
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("star_trails").to_string();
-    let _tmp;
-    let (frames, single) = if input.is_dir() {
+    let mut tmp = None;
+    let (all_frames, single) = if input.is_dir() {
         (folder_frames(input)?, false)
     } else if input.is_file() && IMAGE_EXT.contains(&ext_of(input).as_str()) {
         (vec![input.to_path_buf()], true)
     } else if input.is_file() {
         progress("ffmpeg: reading the video frames", 0.0);
-        let t = std::env::temp_dir().join(format!("star-trails-{}", std::process::id()));
-        _tmp = TempDir(t.clone());
+        let t = std::env::temp_dir().join(format!("star-trails-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
+        tmp = Some(std::sync::Arc::new(TempDir(t.clone())));
         (video_frames(input, &t)?, false)
     } else {
         return Err(format!("{}: not found", input.display()));
     };
+    let (frames, range_note) = match o.frames {
+        Some((a, b)) => {
+            let n = all_frames.len();
+            let (a, b) = (a.max(1), b.min(n));
+            if a > b {
+                return Err(format!("--frames {a}..{b}: the clip has {n} frames"));
+            }
+            (all_frames[a - 1..b].to_vec(), Some(format!("frames {a} to {b} of {n}")))
+        }
+        None => (all_frames, None),
+    };
     let last = frames.last().unwrap().clone();
-    progress("reading the last frame", 0.02);
-    let input_img = load_rgb(&last)?;
-    let (w, h) = (input_img.width() as usize, input_img.height() as usize);
-    let (gw, gh, gray_last) = load_gray(&last)?;
-    if (gw, gh) != (w, h) {
-        return Err("the frame sizes do not match".into());
-    }
+    let (w, h) = image::image_dimensions(&last).map(|d| (d.0 as usize, d.1 as usize)).map_err(|e| format!("{}: {e}", last.display()))?;
     let kind_auto = o.kind.is_none();
     let kind = match o.kind {
         Some(k) => k,
@@ -225,12 +293,16 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut gap_input = None;
     let boot: Vec<crate::camera::V3>;
     let boot_method: String;
+    let mut used = vec![true; frames.len()];
+    let (mut heads, mut masked_heads, mut static_heads, mut trails, mut stack_gray) = (vec![], 0, 0, None, None);
+    let mut view_frame = frames.len() - 1;
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
         LensRow { model: l, median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
     };
     let (cam, s, turn) = if kind == Kind::Photo {
         progress("photo: fitting the pole to the streak directions", 0.1);
+        let (_, _, gray_last) = load_gray(&last)?;
         let eq = is_equirect(w, h);
         let (fits, best) = photo::fit(&gray_last, w, h, eq, o.center, o.fov, o.lens)?;
         if !eq {
@@ -253,9 +325,18 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let d = Detect::for_frames(w, h, equirect, o.step.max(1));
         let (dw, dh) = (w / d.factor, h / d.factor);
         let n = frames.len();
-        let hs = track::all_heads(&frames, &d, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
-        heads_total = hs.iter().map(|v| v.len()).sum();
-        let pr = track::pairs(&hs, &d);
+        let sc = track::scan(&frames, &d, &track::ScanOpts { masks: o.masks.clone() }, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
+        for &i in &sc.dropped {
+            used[i] = false;
+        }
+        if used.iter().filter(|u| **u).count() < 3 {
+            return Err("fewer than 3 frames are left after the bright-frame check".into());
+        }
+        trails = Some(Trails { built: sc.new_in_max > 0.10, frames: used.iter().filter(|u| **u).count(), new_in_max: sc.new_in_max });
+        stack_gray = Some((sc.stack.clone(), sc.w, sc.h));
+        view_frame = sc.last_used;
+        heads_total = sc.heads.iter().map(|v| v.len()).sum();
+        let pr = track::pairs(&sc.heads, &d);
         let fd = d.factor as f64;
         let (t, model) = if equirect {
             progress(&format!("fit: {} head pairs, 48 starts", pr.len()), 0.5);
@@ -275,10 +356,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             lens_chosen = Some(best);
             (fits[best].fit.clone(), Model::Fisheye(fits[best].model))
         };
-        let full = match t.cam {
-            Cam::Fisheye(c) => Cam::Fisheye(Fisheye { cx: c.cx * fd, cy: c.cy * fd, k: c.k * fd, model: c.model }),
-            Cam::Equirect(_) => Cam::Equirect(Equirect { w, h }),
-        };
+        let full = scale_cam(&t.cam, fd, w, h);
         progress("latitude: bootstrap of the pole (50 resamples)", 0.55);
         boot = track::bootstrap_axes(&pr, model, &t.q, 50, 7);
         boot_method = format!(
@@ -287,7 +365,10 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             if equirect { "360 frame," } else { "lens rule fixed; lens centre, scale and" }
         );
         let r = (full, t.s, Some(t.a));
-        gap_input = Some((hs, model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side));
+        gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side));
+        masked_heads = sc.masked_heads;
+        static_heads = sc.static_heads;
+        heads = sc.heads;
         detect = Some(d);
         track = Some(t);
         r
@@ -310,7 +391,9 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             ));
         }
     }
-    let gaps = gap_input.map(|(hs, model, q, dcam, rate, side)| {
+    // turn per frame about the visible pole: the hour angle of the control stars grows by this much per frame
+    let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, sky.pole).signum();
+    let gaps = gap_input.map(|(model, q, dcam, rate, side)| {
         progress("rotation test: long frame gaps", 0.6);
         let nfr = frames.len();
         let mut g: Vec<usize> = [5usize, 30, 90].iter().map(|&g| if nfr >= 231 { g } else { ((g as f64 * nfr as f64 / 231.0).round() as usize).max(1) }).collect();
@@ -318,38 +401,71 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         g.retain(|&x| x + 3 < nfr);
         let radius = 40.0 * side / 2048.0;
         let dsky = Sky::new(&dcam, s, turn, o.lat, lim);
+        let om = pole_turn(q[q.len() - 1], o.step.max(1) as f64);
         let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius)).collect() };
-        let fixed_h = slope::track_heads(&dcam, &dsky, rate, nfr, 0.0);
-        let drift_h = slope::track_heads(&dcam, &dsky, rate, nfr, slope::DRIFT);
-        GapTest { gaps: g.clone(), radius_px: radius, real: run(&hs), fixed: run(&fixed_h), drift: run(&drift_h) }
+        let fixed_h = slope::track_heads(&dcam, &dsky, om, nfr, 0.0);
+        let drift_h = slope::track_heads(&dcam, &dsky, om, nfr, slope::DRIFT);
+        GapTest { gaps: g.clone(), radius_px: radius, real: run(&heads), fixed: run(&fixed_h), drift: run(&drift_h) }
     });
     let pole_px = match cam {
-        Cam::Fisheye(f) => { let p = f.pix(sky.pole); (p.0, p.1) }
+        Cam::Fisheye(f) => {
+            let p = f.pix(sky.pole);
+            (p.0, p.1)
+        }
         Cam::Equirect(e) => e.pix(sky.pole),
     };
     let pole_axis_deg = angle(sky.pole, [0.0, 0.0, 1.0]).to_degrees();
 
+    // the trail image: built here when the footage does not hold the trails, else the last used frame
+    let built = trails.as_ref().is_some_and(|t| t.built);
+    let stack = stack_gray.map(|(g, sw, sh)| stretch(&g, sw, sh));
+    let (src_img, src_gray, src_cam) = match (&stack, built) {
+        (Some((g, rgb)), true) => {
+            let f = rgb.width() as f64 / w as f64;
+            (rgb.clone(), g.clone(), scale_cam(&cam, f, rgb.width() as usize, rgb.height() as usize))
+        }
+        _ => {
+            let p = &frames[view_frame];
+            (load_rgb(p)?, load_gray(p)?.2, cam)
+        }
+    };
+    let (sw, sh) = (src_img.width() as usize, src_img.height() as usize);
     progress("reprojecting: 360 frame and declination layout", 0.7);
     let (ow, oh) = o.size;
-    let (pano, cel) = rayon::join(|| sky::render(&input_img, &cam, &sky, ow, oh, false), || sky::render(&input_img, &cam, &sky, ow, oh, true));
+    let (pano, cel) = rayon::join(|| sky::render(&src_img, &src_cam, &sky, ow, oh, false), || sky::render(&src_img, &src_cam, &sky, ow, oh, true));
+    // the input view shows one raw frame: the last used frame, or the middle used frame when the trails are stacked here
+    if built {
+        let u: Vec<usize> = (0..frames.len()).filter(|&i| used[i]).collect();
+        view_frame = u[u.len() / 2];
+    }
+    let input_img = if built { load_rgb(&frames[view_frame])? } else { src_img.clone() };
     let mut input_circles = input_img.clone();
     sky::circles_input(&mut input_circles, &cam, &sky);
     let mut pano_circles = pano.clone();
     sky::circles_pano(&mut pano_circles, &sky);
     let mut cel_circles = cel.clone();
     sky::circles_cel(&mut cel_circles, &sky);
+    let (stack, stack_circles) = match stack {
+        Some((_, rgb)) => {
+            let f = rgb.width() as f64 / w as f64;
+            let c = scale_cam(&cam, f, rgb.width() as usize, rgb.height() as usize);
+            let mut sc = rgb.clone();
+            sky::circles_input(&mut sc, &c, &sky);
+            (Some(rgb), Some(sc))
+        }
+        None => (None, None),
+    };
 
     progress("slope test: real trails and the two control skies", 0.85);
     let (om, nfr, sim_note) = match &track {
-        Some(t) => (
-            t.a.abs() / o.step.max(1) as f64,
-            frames.len(),
-            format!("turning rate from the fit: {:.6} rad per frame over {} frames", t.a.abs() / o.step.max(1) as f64, frames.len()),
-        ),
+        Some(t) => {
+            let om = pole_turn(t.a, o.step.max(1) as f64);
+            (om, frames.len(), format!("turning rate from the fit: {:.6} rad per frame over {} frames", om.abs(), frames.len()))
+        }
         None => (30f64.to_radians() / 230.0, 230, "a photo has no turning rate: the control tracks span 30 deg of hour angle in 230 steps".to_string()),
     };
     let m = slope::layout_scale(if matches!(cam, Cam::Equirect(_)) { w / 2 } else { w.min(h) });
-    let real = slope::real_layout(&gray_last, w, h, &cam, &sky, m);
+    let real = slope::real_layout(&src_gray, sw, sh, &src_cam, &sky, m);
     let st = slope::run(&real, &cam, &sky, om, nfr, m);
     let (resid_hist, resid_unit) = match (&track, &photo) {
         (Some(t), _) => (histogram(&t.resid, 40, 0.0, 40.0), "px"),
@@ -393,6 +509,18 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         pano_circles,
         cel,
         cel_circles,
+        frame_paths: frames,
+        used,
+        view_frame,
+        heads,
+        masked_heads,
+        static_heads,
+        masks: o.masks.clone(),
+        range_note,
+        trails,
+        stack,
+        stack_circles,
+        tmp,
     })
 }
 
@@ -473,6 +601,13 @@ impl Analysis {
             "rotation_test": self.gaps,
             "latitude_from_stars": self.lat_est,
             "latitude_given": self.lat_given,
+            "trails": self.trails,
+            "frames_used": self.used.iter().filter(|u| **u).count(),
+            "frames_dropped": self.used.iter().filter(|u| !**u).count(),
+            "frame_range": self.range_note,
+            "masks": self.masks,
+            "heads_masked": self.masked_heads,
+            "heads_static": self.static_heads,
             "camera": self.cam,
             "fov_deg": self.fov_deg(),
             "sky": self.sky,
@@ -508,13 +643,18 @@ impl Analysis {
 
     pub fn image_files(&self) -> Vec<(String, &RgbImage)> {
         let s = &self.stem;
-        vec![
+        let mut v = vec![
             (format!("{s}_input_circles.png"), &self.input_circles),
             (format!("{s}_360.png"), &self.pano),
             (format!("{s}_360_circles.png"), &self.pano_circles),
             (format!("{s}_declination.png"), &self.cel),
             (format!("{s}_declination_circles.png"), &self.cel_circles),
-        ]
+        ];
+        if let (Some(a), Some(b)) = (&self.stack, &self.stack_circles) {
+            v.push((format!("{s}_stack.png"), a));
+            v.push((format!("{s}_stack_circles.png"), b));
+        }
+        v
     }
 }
 
@@ -545,4 +685,34 @@ pub fn num(x: f64, dp: usize) -> String {
         o += f;
     }
     o
+}
+
+/// Masks typed as "x,y,w,h" separated by ';' (or one per --mask option).
+pub fn parse_masks(t: &str) -> Result<Vec<[f64; 4]>, String> {
+    t.split(';')
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| {
+            let v: Vec<f64> = m.split(',').map(|x| x.trim().parse::<f64>().map_err(|_| format!("mask '{m}': four numbers x,y,w,h"))).collect::<Result<_, _>>()?;
+            if v.len() != 4 || v[2] <= 0.0 || v[3] <= 0.0 {
+                return Err(format!("mask '{m}': four numbers x,y,w,h with w and h above 0"));
+            }
+            Ok([v[0], v[1], v[2], v[3]])
+        })
+        .collect()
+}
+
+/// Frame range typed as "a..b" (counted from 1, both included).
+pub fn parse_range(t: &str) -> Result<Option<(usize, usize)>, String> {
+    let t = t.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let (a, b) = t.split_once("..").ok_or(format!("frames '{t}': write first..last, for example 10..300"))?;
+    let p = |x: &str| x.trim().parse::<usize>().map_err(|_| format!("frames '{t}': whole numbers"));
+    let (a, b) = (p(a)?, p(b)?);
+    if a == 0 || b < a {
+        return Err(format!("frames '{t}': first..last with 1 <= first <= last"));
+    }
+    Ok(Some((a, b)))
 }

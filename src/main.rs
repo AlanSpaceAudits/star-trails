@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
+mod play_ui;
 
 use star_trails::camera::Lens;
 use star_trails::pipeline::{analyze, Kind, Opts};
@@ -12,7 +13,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--fov DEG] [--center X,Y] [--credit TEXT] [--details]
+                            [--mask X,Y,W,H]... [--frames A..B] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
   --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
@@ -25,7 +26,10 @@ Usage:
   --dec-top: declination at the top of the layouts (default: top of the covered sky, rounded up to 10 deg).
   --fov, --center: photo mode, fisheye: lens field across the shorter side of the frame, and lens centre.
   --credit: footage credit printed in the report.
-  --details: also print the technical extras of each section.";
+  --mask: a region to ignore, in frame pixels (repeat for more); for captions, lights, the ground.
+  --frames: use only frames A to B (counted from 1).
+  --details: also print the technical extras of each section.
+  --video: also write playback videos of the three views with the circles (needs ffmpeg).";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
     let (a, b) = s.split_once(sep).ok_or(format!("{what}: expected two numbers separated by '{sep}'"))?;
@@ -41,11 +45,13 @@ fn cli(a: &[String]) -> Result<(), String> {
     match a[0].as_str() {
         "analyze" => {
             let mut o = Opts::default();
-            let (mut input, mut out, mut details) = (None, None, false);
+            let (mut input, mut out, mut details, mut video) = (None, None, false, false);
             let mut it = a[1..].iter();
             while let Some(x) = it.next() {
                 if x == "--details" {
                     details = true;
+                } else if x == "--video" {
+                    video = true;
                 } else if let Some(k) = x.strip_prefix("--") {
                     let (k, v) = match k.split_once('=') {
                         Some((k, v)) => (k.to_string(), v.to_string()),
@@ -69,6 +75,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                         "credit" => o.credit = v,
                         "lens" => o.lens = if v.eq_ignore_ascii_case("auto") { None } else { Some(v.parse::<Lens>()?) },
                         "dec-top" => o.dec_top = Some(num(&v)?),
+                        "mask" => o.masks.extend(star_trails::pipeline::parse_masks(&v)?),
+                        "frames" => o.frames = star_trails::pipeline::parse_range(&v)?,
                         _ => return Err(format!("unknown option --{k}\n\n{USAGE}")),
                     }
                 } else if input.is_none() {
@@ -85,6 +93,11 @@ fn cli(a: &[String]) -> Result<(), String> {
             print!("{}", star_trails::results::text(&r, std::io::stdout().is_terminal(), details));
             for p in r.write(&out)? {
                 println!("wrote {}", p.display());
+            }
+            if video {
+                for p in star_trails::playback::write_videos(&r, &out, 25.0, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))? {
+                    println!("wrote {}", p.display());
+                }
             }
             eprintln!("time {:.1} s", t0.elapsed().as_secs_f64());
         }

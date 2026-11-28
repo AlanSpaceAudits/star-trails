@@ -159,8 +159,23 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             ("Pair distance".into(), vec![t(format!("below {} px", num(x.max_dist, 0)))]),
         ]));
     }
+    let nused = a.used.iter().filter(|u| **u).count();
+    let ndrop = a.frames - nused;
+    if a.track.is_some() {
+        det.push(Block::Rows(vec![
+            ("Frames used".into(), vec![m(format!("{} of {}", sep(nused), sep(a.frames))), t(a.range_note.as_ref().map_or(String::new(), |r| format!(" ({r})")))]),
+            ("Heads in masks".into(), vec![m(sep(a.masked_heads)), t(format!(" ({} mask{})", a.masks.len(), if a.masks.len() == 1 { "" } else { "s" }))]),
+            ("Heads at fixed spots".into(), vec![m(sep(a.static_heads)), t(" (a spot with a head in more than 30 % of the frames: captions, lights)")]),
+        ]));
+    }
     let stars = match (&a.track, &a.photo) {
-        (Some(tr), _) => vec![m(sep(a.heads_total)), t(" star positions found; "), m(sep(tr.pairs)), t(format!(" matched {} frames apart.", a.detect.map_or(5, |x| x.step)))],
+        (Some(tr), _) => {
+            let mut v = vec![m(sep(a.heads_total)), t(" star positions found; "), m(sep(tr.pairs)), t(format!(" matched {} frames apart.", a.detect.map_or(5, |x| x.step)))];
+            if ndrop > 0 {
+                v.extend([t(" "), m(sep(ndrop)), t(" frames left out for a sudden or large change in brightness.")]);
+            }
+            v
+        }
         (_, Some(p)) => vec![m(sep(p.points)), t(" streak points measured in the photo.")],
         _ => vec![],
     };
@@ -380,6 +395,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         title: "Trail slope".into(),
         what: "Laid out by declination, a star that keeps its distance from the pole draws a level line. The slope is the tilt of the trails, in degrees of declination per degree turned (°/°).".into(),
         blocks: vec![Block::Rows(vec![
+            ("Trails".into(), vec![m(a.trails.as_ref().map_or("the photo".into(), |x| x.text()))]),
             ("Real trails".into(), vec![m(format!("{}°/°", num(s.real.median, 4))), t(" (median)")]),
             ("Simulated fixed sky".into(), vec![(format!("{}°/°", num(s.fixed.median, 4)), Src::Fixed), t(" (every star keeps its declination)")]),
             ("Simulated drifting sky".into(), vec![(format!("{}°/°", num(s.drift.median, 4)), Src::Drift), t(format!(" (declination moves {}° per degree turned)", num(s.drift_rate, 2)))]),
@@ -387,6 +403,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         details: vec![Block::Rows(vec![
             ("p90".into(), vec![m(num(s.real.p90, 4)), t(" / "), (num(s.fixed.p90, 4), Src::Fixed), t(" / "), (num(s.drift.p90, 4), Src::Drift)]),
             ("Pixels measured".into(), vec![m(sep(s.real.n)), t(" / "), (sep(s.fixed.n), Src::Fixed), t(" / "), (sep(s.drift.n), Src::Drift)]),
+            ("Stack test".into(), vec![t(a.trails.as_ref().map_or("-".into(), |x| format!("{} % of pixels brighter in the maximum of all used frames than in the last one (more than 10 %: trails built here)", num(x.new_in_max * 100.0, 2))))]),
             ("Layout".into(), vec![t(format!("{} × {} px, top {}, blur sigmas {} and {} px", sep(s.layout_w), sep(s.layout_h), deg(a.sky.dec_top, 0), num(s.sigma_pre, 0), num(s.sigma_tensor, 0)))]),
             ("Controls".into(), vec![t(format!("{} stars, seed {}; {}", s.stars, s.seed, a.sim_note))]),
         ])],
