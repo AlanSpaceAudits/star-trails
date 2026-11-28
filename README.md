@@ -97,26 +97,41 @@ The real trails measure like the fixed sky, 40 times below the drifting sky.
 
 ## How it works
 
-Seven steps. Each step uses only the footage.
+Eight steps. Each step uses only the footage.
 
 1. **Every pixel is a direction.** A lens rule turns the distance r from the image centre into the angle θ from the lens axis.
    The four common fisheye rules are equidistant (r = kθ), equisolid (r = 2k sin θ/2), stereographic (r = 2k tan θ/2) and orthographic (r = k sin θ).
    A 360 frame needs no lens rule: the column is the azimuth and the row is the altitude.
-   No lens data is needed: the centre, the scale and the rule are all measured in step 3.
+   No lens data is needed: the centre, the scale and the rule are all measured in step 4.
 2. **Find the stars in each frame.** Each frame minus the frame before it leaves only the newest piece of every trail. The centre of each piece is a star head.
-3. **Fit one rotation for every star.** Each head is matched to the nearest head 5 frames later. One rotation about one fixed axis
+   Frames with a sudden or large change in brightness (twilight, the Moon, a change of exposure) are left out, and so are spots that show a head in many frames (captions, lights).
+3. **Build the trails when the footage does not.** Some cameras save each exposure on its own, so a frame shows dots, not trails.
+   The program then builds its own trail image: the per-pixel maximum of every used frame after its local background is taken off.
+   It checks this by itself: if the last frame already holds the trails, that frame is used.
+4. **Fit one rotation for every star.** Each head is matched to the nearest head 5 frames later. One rotation about one fixed axis
    (the Rodrigues formula) is fitted to all pairs at once, together with the lens centre and scale, once for each lens rule.
    The rule with the lowest miss wins. The visible end of the axis is the celestial pole.
-4. **Lay the same pixels out again.** For each output pixel, the program finds its direction on the sky and reads the footage pixel that saw it:
+5. **Lay the same pixels out again.** For each output pixel, the program finds its direction on the sky and reads the footage pixel that saw it:
    a 360 frame (azimuth, altitude) and a declination layout (angle around the pole, distance from the pole).
-5. **Measure each trail's tilt.** In the declination layout a trail at fixed declination is level.
+6. **Measure each trail's tilt.** In the declination layout a trail at fixed declination is level.
    The structure tensor measures the direction of the streaks at every pixel and gives the slope in degrees of declination per degree turned.
-6. **Read the latitude off the pole.** With the camera pointed straight up, the lens axis is the zenith, so the pole's angle from the lens axis is 90° minus the latitude.
+7. **Read the latitude off the pole.** With the camera pointed straight up, the lens axis is the zenith, so the pole's angle from the lens axis is 90° minus the latitude.
    The sense of rotation tells north from south. A bootstrap of the fit gives the spread.
-7. **Check the method on known skies.** A simulated fixed sky and a simulated drifting sky, with the same lens, pole and turning rate,
-   go through steps 3 to 5. The rotation test also repeats step 3 over gaps of 30 and 90 frames, where any drift builds up.
+8. **Check the method on known skies.** A simulated fixed sky and a simulated drifting sky, with the same lens, pole and turning rate,
+   go through steps 4 to 6. The rotation test also repeats step 3 over gaps of 30 and 90 frames, where any drift builds up.
 
 The full formulas and settings are below, in [The method in detail](#the-method-in-detail).
+
+## Footage that does not build up trails
+
+Many all-sky and weather cameras save one exposure per frame, so each frame shows the stars as dots.
+Star Trails finds the stars in these frames the same way and builds the trails itself by stacking.
+The results page says which case it found: "trails: built by stacking N frames" or "trails: already in the footage".
+The stack is in its own tab, "Star trails, stacked here", and in the outputs as `NAME_stack.png`.
+
+Such footage often also holds frames from dusk, dawn or moonrise, and a burned-in caption.
+Frames with a sudden or large change in brightness are left out by themselves, and the results say how many.
+For more control, give `--frames A..B` to use part of the clip and `--mask X,Y,W,H` (repeatable) to leave out a caption, the ground or a building.
 
 ## Download and run
 
@@ -160,14 +175,24 @@ The Results tab comes first. It reads from top to bottom: the footage, the stars
 the pole and the latitude, the rotation test, the trail slope and a verdict built from the numbers. Technical extras sit under each "Details".
 The other tabs show the input with circles of fixed declination, the 360 frame, the declination layout, the residuals of the fit,
 the lens models, the rotation test and the slope histograms. The Lens field picks the lens model (auto by default).
-The checkbox on the 360 and declination tabs turns the circles on and off.
+The checkbox above the image tabs turns the circles on and off.
+
+The Input, 360 frame and declination tabs play the footage. The circles stay on top, so each star can be watched moving along its circle.
+Under the image: play and pause, a frame slider, the speed in frames per second, loop, "trails" (each star draws its own trail as the clip plays),
+"star heads" (rings on the stars found in the current frame) and "all frames" (also the frames left out of the analysis).
+Before playback starts, each tab shows a still: a dark frame used in the analysis, or the stack.
+
+<p align="center">
+  <img src="docs/images/gui_playback.png" alt="Playback of the ESO footage with the circles of fixed declination and the star heads of the current frame" width="100%">
+  <br><sub>Playback: frame 116 of the ESO 4K footage, the circles of fixed declination (amber) and the star heads found in this frame (cyan rings).</sub>
+</p>
 
 ## The command line
 
 ```
 star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details]
+                          [--mask X,Y,W,H]... [--frames A..B] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
 ```
 
 | Option | Meaning |
@@ -182,12 +207,16 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--fov`, `--center` | Photo mode, fisheye: field across the shorter side of the frame, and the lens centre in pixels. |
 | `--credit` | Footage credit printed in the report. |
 | `--details` | Also print the technical extras of each section. |
+| `--mask` | A region to leave out, x, y, width and height in frame pixels. Repeat it for more regions. |
+| `--frames` | Use only frames A to B, counted from 1. |
+| `--video` | Also write playback videos of the three views with the circles (needs `ffmpeg`): `NAME_fisheye_play.mp4`, `NAME_360_play.mp4`, `NAME_declination_play.mp4`. |
 
 The command prints the results page (in colour in a terminal) and writes:
 
 - `NAME_input_circles.png`
 - `NAME_360.png`, `NAME_360_circles.png`
 - `NAME_declination.png`, `NAME_declination_circles.png`
+- `NAME_stack.png`, `NAME_stack_circles.png` (video input)
 - `NAME_results.json`
 - `NAME_star_trails_report.html`
 
@@ -221,6 +250,12 @@ v     = (sin theta cos phi, sin theta sin phi, cos theta)
    Frames larger than 1536 px are first averaged in blocks of 2 x 2 (or more) to a grid of at most 2048 px.
    On a 1024 px grid: threshold 18 of 255, blobs of 3 to 200 px, pairs closer than 25 px.
    On a 2048 px grid: threshold 14, blobs of 8 to 800 px, pairs closer than 50 px.
+   Frames left out: a change in mean brightness against the frame before of more than 8 median deviations (at least 2 gray levels),
+   a mean more than 6 median deviations (at least 20 gray levels) above the clip's median, or more than 20 % of the pixels saturated.
+   Heads at a spot (a cell of 4 px on a 1024 px grid) that shows a head in more than 30 % of the frame differences are left out.
+   Trails: the stack is the per-pixel maximum over the used frames of (frame minus its mean over a box of 13 px on a 1024 px grid), clipped at 0.
+   When more than 10 % of the pixels of the plain maximum are brighter than the last used frame by over 25 gray levels, the footage does not build its own trails,
+   and the stack is used for the 360 frame, the declination layout and the slope test.
 2. Pairs. Heads of difference k matched to the nearest head of difference k + 5, for k = 0, 3, 6, ...
 3. Fit. One rotation about one fixed axis explains every pair:
 
@@ -357,7 +392,8 @@ cargo test --release
 The tests cover the Rodrigues rotation, the camera round trips, a synthetic fisheye video fitted back to its lens and axis,
 a synthetic 360 video fitted back to its pole and latitude, a synthetic fisheye video on the zenith that gives back its latitude (35° S),
 a synthetic photo fitted back to its pole,
-the slope of a fixed sky (about 0) and of a drifting sky (about 0.25), and the NumPy random generator.
+the slope of a fixed sky (about 0) and of a drifting sky (about 0.25), the control skies of a northern sky on a wide frame
+(one rotation fits at every gap), and the NumPy random generator.
 
 Screenshots of the window, rendered offscreen:
 
