@@ -112,17 +112,25 @@ pub fn folder_frames(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// Frames of a video file, written by ffmpeg into a temporary folder.
 fn video_frames(file: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-nostdin", "-i"])
-        .arg(file)
-        .args(["-vsync", "0"])
-        .arg(tmp.join("%06d.png"))
-        .output()
-        .map_err(|_| "ffmpeg was not found. Install ffmpeg and put it on the PATH, or give a folder of frames instead of the video.".to_string())?;
-    if !out.status.success() {
-        return Err(format!("ffmpeg could not read {}: {}", file.display(), String::from_utf8_lossy(&out.stderr).trim()));
+    // -fps_mode needs ffmpeg 5.1 or newer; older builds take -vsync
+    let mut last = String::new();
+    for sync in [["-fps_mode", "passthrough"], ["-vsync", "0"]] {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(file)
+            .args(sync)
+            .arg(tmp.join("%06d.png"))
+            .output()
+            .map_err(|_| "ffmpeg was not found. Install ffmpeg and put it on the PATH, or give a folder of frames instead of the video.".to_string())?;
+        if out.status.success() {
+            return folder_frames(tmp);
+        }
+        last = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !last.contains("fps_mode") {
+            break;
+        }
     }
-    folder_frames(tmp)
+    Err(format!("ffmpeg could not read {}: {last}", file.display()))
 }
 
 fn is_equirect(w: usize, h: usize) -> bool {
@@ -149,9 +157,8 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     } else if input.is_file() {
         progress("ffmpeg: reading the video frames", 0.0);
         let t = std::env::temp_dir().join(format!("star-trails-{}", std::process::id()));
-        let f = video_frames(input, &t)?;
-        _tmp = TempDir(t);
-        (f, false)
+        _tmp = TempDir(t.clone());
+        (video_frames(input, &t)?, false)
     } else {
         return Err(format!("{}: not found", input.display()));
     };

@@ -24,8 +24,9 @@ impl Detect {
     pub fn new(scale: f64, step: usize) -> Detect {
         Detect {
             scale,
-            threshold: 18.0,
-            area_min: (3.0 * scale * scale).round().max(3.0) as usize,
+            // the blur widens with the frame size, which lowers the peak of a thin trail head
+            threshold: (18.0 / scale.max(1.0).sqrt()) as f32,
+            area_min: (3.0 * scale).round().max(3.0) as usize,
             area_max: (200.0 * scale * scale).round() as usize,
             max_dist: 25.0 * scale,
             step,
