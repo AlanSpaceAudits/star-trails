@@ -85,7 +85,7 @@ star-trails analyze my_frames/ --lat -29.26 --out results/     # also compare wi
 | Star-head pairs fitted | 80,643 |
 | Lens picked by the stars | equisolid (median miss 0.60 px; equidistant 0.86, orthographic 1.10, stereographic 1.45) |
 | Pole from the lens axis | 60.83°. The latitude is not used in the fit. |
-| **Latitude from the stars** (camera pointed straight up) | **29.17° S ± 0.09°** (1 sd, 50 resamples). La Silla is at 29.26° S: 0.09° apart, about 10 km. |
+| **Latitude from the stars** (camera pointed straight up) | **29.17° S ± 0.09°** (1 sd, 50 resamples of the pairs). La Silla is at 29.26° S: 0.09° apart, about 10 km. |
 | One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.40 / 2.89 px |
 | Same test, simulated fixed sky | 0.00 / 0.01 / 0.01 px |
 | Same test, simulated drifting sky | 1.51 / 8.71 / 24.5 px (65% of stars found at 90 frames) |
@@ -129,9 +129,23 @@ Star Trails finds the stars in these frames the same way and builds the trails i
 The results page says which case it found: "trails: built by stacking N frames" or "trails: already in the footage".
 The stack is in its own tab, "Star trails, stacked here", and in the outputs as `NAME_stack.png`.
 
-Such footage often also holds frames from dusk, dawn or moonrise, and a burned-in caption.
-Frames with a sudden or large change in brightness are left out by themselves, and the results say how many.
+Such footage often also holds frames from daylight, dusk, dawn or moonlight, short exposures and a burned-in caption.
+For this footage the program keeps the frames with the most star dots and a dark sky, and the results list each rule and how many frames it left out.
+It also finds the lens image circle (the ring where the picture ends) and keeps only the stars inside it.
 For more control, give `--frames A..B` to use part of the clip and `--mask X,Y,W,H` (repeatable) to leave out a caption, the ground or a building.
+When the time between frames is known, `--interval SECONDS` holds the turn per frame at the sky's turn (360° in 86,164.1 s); the results show the fitted turn next to it.
+
+A video is unpacked to the system temporary folder. On some Linux systems that folder is in memory; for a long clip set `TMPDIR` to a folder on disk.
+
+### How firmly the footage fixes the latitude
+
+The ± of the latitude covers only the resampling of the star pairs. Two more checks are shown:
+
+- the latitudes of all lens rules whose median miss is within 10 % of the best,
+- the latitude with the lens centre held on the image circle and with it fitted from the stars.
+
+When either range is wider than 1°, the results say in amber: "The footage does not pin the lens down; the latitude range is A to B."
+All latitudes assume the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees.
 
 ## Download and run
 
@@ -192,7 +206,8 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
 ```
 star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                          [--mask X,Y,W,H]... [--frames A..B] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
+                          [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS]
+                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
 ```
 
 | Option | Meaning |
@@ -209,6 +224,8 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--details` | Also print the technical extras of each section. |
 | `--mask` | A region to leave out, x, y, width and height in frame pixels. Repeat it for more regions. |
 | `--frames` | Use only frames A to B, counted from 1. |
+| `--center-from` | Fisheye lens centre: `fit` (default; fitted from the stars, started at the image circle) or `circle` (held on the image circle). |
+| `--interval` | Seconds between frames. Holds the turn per frame at 360° × interval / 86,164.1 s. |
 | `--video` | Also write playback videos of the three views with the circles (needs `ffmpeg`): `NAME_fisheye_play.mp4`, `NAME_360_play.mp4`, `NAME_declination_play.mp4`. |
 
 The command prints the results page (in colour in a terminal) and writes:
@@ -252,10 +269,17 @@ v     = (sin theta cos phi, sin theta sin phi, cos theta)
    On a 2048 px grid: threshold 14, blobs of 8 to 800 px, pairs closer than 50 px.
    Frames left out: a change in mean brightness against the frame before of more than 8 median deviations (at least 2 gray levels),
    a mean more than 6 median deviations (at least 20 gray levels) above the clip's median, or more than 20 % of the pixels saturated.
+   For footage that does not build up trails also: fewer than half the star dots of the clearest frames (star dots: blobs of 2 to 40 px
+   above 20 in the high-pass image, in a disk of 0.35 of the frame around its centre), then a sky background (the median of that disk)
+   more than 6 median deviations (at least 20 gray levels) above the darkest tenth of the frames left.
+   Footage builds up its own trails when under 15 % of the changes of the star pixels between frames are a star leaving a pixel.
+   Image circle (fisheye): the strongest bright-to-dark step on 720 rays out from the centre of the median of up to 31 used frames,
+   fitted with a circle and trimmed four times; it counts when the edge points fit within 5 % of the radius.
+   Heads beyond 0.95 of its radius are left out, the fit starts at its centre with its edge at 90° from the lens axis,
+   and with `--center-from circle` the centre is held on it.
    Heads at a spot (a cell of 4 px on a 1024 px grid) that shows a head in more than 30 % of the frame differences are left out.
    Trails: the stack is the per-pixel maximum over the used frames of (frame minus its mean over a box of 13 px on a 1024 px grid), clipped at 0.
-   When more than 10 % of the pixels of the plain maximum are brighter than the last used frame by over 25 gray levels, the footage does not build its own trails,
-   and the stack is used for the 360 frame, the declination layout and the slope test.
+   When the footage does not build up its own trails, the stack is used for the 360 frame, the declination layout and the slope test.
 2. Pairs. Heads of difference k matched to the nearest head of difference k + 5, for k = 0, 3, 6, ...
 3. Fit. One rotation about one fixed axis explains every pair:
 
