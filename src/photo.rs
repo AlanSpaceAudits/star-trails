@@ -19,6 +19,9 @@ pub struct PhotoFit {
     pub cost: f64,
     #[serde(skip)]
     pub resid_deg: Vec<f64>,
+    /// Streak points used (x, y, measured direction).
+    #[serde(skip)]
+    pub pts: Vec<(f64, f64, f64)>,
     pub median_deg: f64,
     pub p75_deg: f64,
     pub p90_deg: f64,
@@ -114,7 +117,7 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
         .collect();
     let half_side = w.min(h) as f64 / 2.0;
     if equirect {
-        return Ok((vec![fit_cam(&cand, Cam::Equirect(Equirect { w, h }), PI, "360 frame".to_string(), w, half_side)?], 0));
+        return Ok((vec![fit_cam(&cand, Cam::Equirect(Equirect { w, h }), PI, "360 frame".to_string(), half_side)?], 0));
     }
     let circle = image_circle(gray, w, h);
     let (cx, cy, c_from) = match (center, circle) {
@@ -133,14 +136,14 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
             };
             let cam = Fisheye { cx, cy, k, model: l };
             let lim = cam.theta_at((w as f64).hypot(h as f64) / 2.0).min(PI / 2.0 * 1.02);
-            fit_cam(&cand, Cam::Fisheye(cam), lim, format!("{} lens; {c_from}; {k_from}", l.name()), w, half_side)
+            fit_cam(&cand, Cam::Fisheye(cam), lim, format!("{} lens; {c_from}; {k_from}", l.name()), half_side)
         })
         .collect::<Result<_, _>>()?;
     let best = (0..fits.len()).min_by(|&a, &b| fits[a].median_deg.total_cmp(&fits[b].median_deg)).unwrap();
     Ok((fits, best))
 }
 
-fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, w: usize, half_side: f64) -> Result<PhotoFit, String> {
+fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half_side: f64) -> Result<PhotoFit, String> {
     let mut pts: Vec<(f64, f64, f64)> = cand
         .iter()
         .copied()
@@ -156,12 +159,8 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, w: u
         let step = pts.len() as f64 / 20000.0;
         pts = (0..20000).map(|k| pts[(k as f64 * step) as usize]).collect();
     }
-    let wrap = if matches!(cam, Cam::Equirect(_)) { w as f64 } else { 0.0 };
-    let res = |q: &[f64]| -> Vec<f64> {
-        let s = axis(q[0], q[1]);
-        pts.iter().map(|&(x, y, m)| predicted(&cam, s, x, y, wrap).map_or(0.0, |p| (m - p).sin())).collect()
-    };
-    let opts = lm::Opts { soft_l1: Some(0.1), jac_scale: false };
+    let res = |q: &[f64]| residuals(&pts, &cam, q);
+    let opts = OPTS;
     let mut starts = vec![];
     for u0 in [10.0f64, 30.0, 50.0, 70.0, 90.0] {
         for w0 in 0..8 {
@@ -211,7 +210,35 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, w: u
         p90_deg: percentile(&e, 90.0),
         by_radius,
         resid_deg: e,
+        pts,
     })
+}
+
+const OPTS: lm::Opts = lm::Opts { soft_l1: Some(0.1), jac_scale: false };
+
+/// Sine of the angle between each measured streak direction and the direction predicted for the axis (u, w).
+fn residuals(pts: &[(f64, f64, f64)], cam: &Cam, q: &[f64]) -> Vec<f64> {
+    let wrap = match cam {
+        Cam::Equirect(e) => e.w as f64,
+        _ => 0.0,
+    };
+    let s = axis(q[0], q[1]);
+    pts.iter().map(|&(x, y, m)| predicted(cam, s, x, y, wrap).map_or(0.0, |p| (m - p).sin())).collect()
+}
+
+/// Bootstrap of the photo pole: `n` resamples of the streak points (fixed seed), lens fixed, pole refitted.
+pub fn bootstrap_axes(f: &PhotoFit, n: usize, seed: u64) -> Vec<V3> {
+    let mut rng = crate::slope::NpRng::new(seed);
+    let np = f.pts.len();
+    let draws: Vec<Vec<usize>> = (0..n).map(|_| (0..np).map(|_| ((rng.uniform(0.0, 1.0) * np as f64) as usize).min(np - 1)).collect()).collect();
+    draws
+        .par_iter()
+        .map(|idx| {
+            let sample: Vec<(f64, f64, f64)> = idx.iter().map(|&i| f.pts[i]).collect();
+            let r = lm::solve_opts(|q: &[f64]| residuals(&sample, &f.cam, q), &[f.u, f.w], OPTS);
+            axis(r.x[0], r.x[1])
+        })
+        .collect()
 }
 
 #[cfg(test)]

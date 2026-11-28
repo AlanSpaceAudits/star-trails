@@ -52,9 +52,9 @@ impl Sky {
             let nn = dot(n, n).sqrt();
             let n = if nn > 1e-9 { scale(n, 1.0 / nn) } else { perp(pole) };
             let cz = (90.0 - l.abs()).to_radians();
-            (normalize(add(scale(pole, cz.cos()), scale(n, cz.sin()))), format!("the latitude {l} deg: {:.2} deg from the pole toward the lens axis", 90.0 - l.abs()), Some(l), false)
+            (normalize(add(scale(pole, cz.cos()), scale(n, cz.sin()))), format!("the latitude given ({:.2}° {}): {:.2}° from the pole toward the lens axis", l.abs(), if l < 0.0 { "S" } else { "N" }, 90.0 - l.abs()), Some(l), false)
         } else {
-            (o, "the lens axis (no latitude given)".to_string(), None, false)
+            (o, "the lens axis: camera pointed straight up, latitude from the stars".to_string(), None, false)
         };
         let so = sub(pole, scale(zenith, dot(pole, zenith)));
         let so = if dot(so, so).sqrt() > 1e-9 { normalize(so) } else { perp(zenith) };
@@ -134,6 +134,48 @@ impl Sky {
         (0..721).map(|i| self.cel_v(-PI + TAU * i as f64 / 720.0, dec_deg.to_radians())).collect()
     }
 }
+
+/// Latitude magnitude in degrees from the rotation axis, for a fisheye pointed straight up (lens axis = zenith) or a
+/// level 360 frame: the altitude of the pole, which is 90 deg minus the pole angle from the lens axis.
+pub fn lat_from_axis(s: V3) -> f64 {
+    s[2].abs().clamp(0.0, 1.0).asin().to_degrees()
+}
+
+/// Latitude measured from the footage, with the spread of a bootstrap.
+#[derive(Clone, Debug, Serialize)]
+pub struct LatEstimate {
+    /// Signed latitude in degrees (south negative); the magnitude when the sign is not known.
+    pub deg: f64,
+    /// True when the sense of rotation gives north or south.
+    pub sign_known: bool,
+    /// Standard deviation and 2.5 / 97.5 percentiles of the latitude magnitude over the resamples, degrees.
+    pub sd_deg: f64,
+    pub lo_deg: f64,
+    pub hi_deg: f64,
+    pub resamples: usize,
+    pub method: String,
+}
+
+impl LatEstimate {
+    pub fn new(s: V3, south: Option<bool>, boot: &[V3], method: String) -> LatEstimate {
+        let m = lat_from_axis(s);
+        let v: Vec<f64> = boot.iter().map(|&b| lat_from_axis(b)).collect();
+        let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let sd = if v.len() > 1 { (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (v.len() - 1) as f64).sqrt() } else { f64::NAN };
+        LatEstimate {
+            deg: if south == Some(true) { -m } else { m },
+            sign_known: south.is_some(),
+            sd_deg: sd,
+            lo_deg: crate::imgproc::percentile(&v, 2.5),
+            hi_deg: crate::imgproc::percentile(&v, 97.5),
+            resamples: v.len(),
+            method,
+        }
+    }
+}
+
+/// Kilometres per degree of latitude used in the reports.
+pub const KM_PER_DEG: f64 = 111.2;
 
 fn perp(a: V3) -> V3 {
     let t = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };

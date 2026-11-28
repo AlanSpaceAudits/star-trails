@@ -316,6 +316,20 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>) -> Res
     Ok((out, best))
 }
 
+/// Bootstrap of the rotation axis: `n` resamples of the pairs (drawn with replacement, fixed seed), each fitted again
+/// from the best fit with the same camera model (lens centre, scale and pole refitted). Returns the axis of each resample.
+pub fn bootstrap_axes(p: &[[f64; 4]], m: Model, q: &[f64], n: usize, seed: u64) -> Vec<V3> {
+    let mut rng = crate::slope::NpRng::new(seed);
+    let draws: Vec<Vec<usize>> = (0..n).map(|_| (0..p.len()).map(|_| ((rng.uniform(0.0, 1.0) * p.len() as f64) as usize).min(p.len() - 1)).collect()).collect();
+    draws
+        .par_iter()
+        .filter_map(|idx| {
+            let sample: Vec<[f64; 4]> = idx.iter().map(|&i| p[i]).collect();
+            fit_from(&sample, m, &[q.to_vec()]).ok().map(|f| f.s)
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct GapResult {
     pub gap: usize,
@@ -465,5 +479,59 @@ mod tests {
         assert!(crate::camera::angle(sky.pole, ncp).to_degrees() < 0.5, "pole off by {} deg", crate::camera::angle(sky.pole, ncp).to_degrees());
         assert!((sky.lat_deg.unwrap() - 35.0).abs() < 0.5, "latitude {:?}", sky.lat_deg);
         assert!((f.a.abs() - rate).abs() < 1e-3, "a {}", f.a);
+    }
+
+    /// Fisheye on the zenith at latitude 35 deg S: the south celestial pole is 55 deg from the lens axis,
+    /// and the latitude from the stars comes back as -35 deg.
+    #[test]
+    fn synthetic_fisheye_latitude_from_the_stars() {
+        let (w, h) = (512usize, 512usize);
+        let truth = Fisheye { cx: 258.0, cy: 254.0, k: 165.0, model: Lens::Equidistant };
+        let lat: f64 = -35.0;
+        let pa = (90.0 - lat.abs()).to_radians();
+        let scp = [pa.sin() * 0.7f64.cos(), pa.sin() * 0.7f64.sin(), pa.cos()];
+        let rate = 0.05;
+        let mut st = 4242u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let stars: Vec<V3> = std::iter::repeat_with(|| {
+            let z = rnd() * 0.95 + 0.05;
+            let ph = rnd() * 2.0 * PI;
+            normalize([(1.0 - z * z).sqrt() * ph.cos(), (1.0 - z * z).sqrt() * ph.sin(), z])
+        })
+        .filter(|v| crate::camera::angle(*v, scp) > 40f64.to_radians())
+        .take(150)
+        .collect();
+        let mut frames = vec![];
+        for t in 0..600 {
+            let mut acc = vec![0u8; w * h];
+            for v in &stars {
+                // the sky turns by a positive angle about the south celestial pole
+                let (x, y, th) = truth.pix(rotate(*v, scp, rate * t as f64));
+                if th > 1.45 {
+                    continue;
+                }
+                for py in (y as i64 - 3).max(0)..(y as i64 + 4).min(h as i64) {
+                    for px in (x as i64 - 3).max(0)..(x as i64 + 4).min(w as i64) {
+                        let r2 = (px as f64 - x).powi(2) + (py as f64 - y).powi(2);
+                        let i = py as usize * w + px as usize;
+                        acc[i] = acc[i].max((220.0 * (-r2 / 2.0).exp()) as u8);
+                    }
+                }
+            }
+            frames.push(acc);
+        }
+        let d = Detect::new(1024.0, 1);
+        let hs: Vec<_> = frames.windows(2).map(|f| heads(&f[0], &f[1], w, h, &d)).collect();
+        let p = pairs(&hs, &d);
+        let f = fit(&p, w, h, Model::Fisheye(Lens::Equidistant)).unwrap();
+        let sky = crate::sky::Sky::new(&f.cam, f.s, Some(f.a), None, 1.45);
+        assert_eq!(sky.south, Some(true));
+        let boot = bootstrap_axes(&p, Model::Fisheye(Lens::Equidistant), &f.q, 10, 7);
+        let est = crate::sky::LatEstimate::new(f.s, sky.south, &boot, String::new());
+        assert!((est.deg - lat).abs() < 0.5, "latitude {} sd {}", est.deg, est.sd_deg);
+        assert!(est.sd_deg.is_finite() && est.sd_deg < 0.5, "sd {}", est.sd_deg);
     }
 }

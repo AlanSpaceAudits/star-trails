@@ -1,0 +1,545 @@
+//! The results page: the same sections, wording and colours for the window, the terminal and the HTML report.
+
+use crate::camera::{Cam, Lens};
+use crate::pipeline::{num, sep, Analysis, Kind};
+use crate::sky::KM_PER_DEG;
+
+/// Where a value comes from; sets its colour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Src {
+    /// Plain text.
+    Text,
+    /// Measured from the footage (cyan).
+    Measured,
+    /// Worked out from measurements (amber).
+    Derived,
+    /// Given by the user (grey).
+    Given,
+    /// A variable in a formula.
+    Var,
+    /// Simulated fixed sky (blue).
+    Fixed,
+    /// Simulated drifting sky (red).
+    Drift,
+}
+
+impl Src {
+    pub fn rgb(self) -> Option<[u8; 3]> {
+        match self {
+            Src::Text => None,
+            Src::Measured => Some([0x6e, 0xd2, 0xe6]),
+            Src::Derived => Some([0xff, 0xa5, 0x46]),
+            Src::Given => Some([0x9a, 0x9a, 0xa2]),
+            Src::Var => Some([0xc3, 0xa6, 0xff]),
+            Src::Fixed => Some([0x4f, 0x8f, 0xd6]),
+            Src::Drift => Some([0xf0, 0x5f, 0x5a]),
+        }
+    }
+    pub fn class(self) -> &'static str {
+        match self {
+            Src::Text => "t",
+            Src::Measured => "m",
+            Src::Derived => "d",
+            Src::Given => "g",
+            Src::Var => "v",
+            Src::Fixed => "fx",
+            Src::Drift => "dr",
+        }
+    }
+}
+
+pub type Spans = Vec<(String, Src)>;
+
+fn t(s: impl Into<String>) -> (String, Src) {
+    (s.into(), Src::Text)
+}
+fn m(s: impl Into<String>) -> (String, Src) {
+    (s.into(), Src::Measured)
+}
+fn d(s: impl Into<String>) -> (String, Src) {
+    (s.into(), Src::Derived)
+}
+fn g(s: impl Into<String>) -> (String, Src) {
+    (s.into(), Src::Given)
+}
+fn v(s: impl Into<String>) -> (String, Src) {
+    (s.into(), Src::Var)
+}
+
+pub enum Block {
+    /// Label and value.
+    Rows(Vec<(String, Spans)>),
+    /// Lines of a formula, shown in a monospace box.
+    Formula(Vec<Spans>),
+    Sentence(Spans),
+    /// Header, rows, and the row to mark.
+    Table(Vec<String>, Vec<Spans>, Option<usize>),
+}
+
+pub struct Section {
+    pub title: String,
+    pub what: String,
+    pub blocks: Vec<Block>,
+    pub details: Vec<Block>,
+}
+
+pub const LEGEND: [(&str, Src); 5] = [
+    ("measured from the footage", Src::Measured),
+    ("worked out from measurements", Src::Derived),
+    ("given by you", Src::Given),
+    ("simulated fixed sky", Src::Fixed),
+    ("simulated drifting sky", Src::Drift),
+];
+
+fn deg(x: f64, dp: usize) -> String {
+    format!("{}°", num(x, dp))
+}
+
+fn lat_text(x: f64, sign_known: bool, dp: usize) -> String {
+    if !sign_known {
+        return format!("{} (north or south not known)", deg(x.abs(), dp));
+    }
+    format!("{} {}", deg(x.abs(), dp), if x < 0.0 { "S" } else { "N" })
+}
+
+/// θ from r for a lens rule, as formula spans with the numbers plugged in.
+fn theta_lines(l: Lens, r: f64, k: f64) -> Vec<Spans> {
+    let th = l.inv(r / k).to_degrees();
+    let (rs, ks) = (num(r, 1), num(k, 1));
+    match l {
+        Lens::Equidistant => vec![
+            vec![v("θ"), t(" = "), v("r"), t(" / "), v("k")],
+            vec![v("θ"), t(" = "), d(rs), t(" / "), d(ks), t(" rad = "), d(deg(th, 3))],
+        ],
+        Lens::Equisolid => vec![
+            vec![v("θ"), t(" = 2 asin("), v("r"), t(" / 2"), v("k"), t(")")],
+            vec![v("θ"), t(" = 2 asin("), d(rs), t(" / (2 × "), d(ks), t(")) = 2 asin("), d(num(r / (2.0 * k), 4)), t(") = "), d(deg(th, 3))],
+        ],
+        Lens::Stereographic => vec![
+            vec![v("θ"), t(" = 2 atan("), v("r"), t(" / 2"), v("k"), t(")")],
+            vec![v("θ"), t(" = 2 atan("), d(rs), t(" / (2 × "), d(ks), t(")) = 2 atan("), d(num(r / (2.0 * k), 4)), t(") = "), d(deg(th, 3))],
+        ],
+        Lens::Orthographic => vec![
+            vec![v("θ"), t(" = asin("), v("r"), t(" / "), v("k"), t(")")],
+            vec![v("θ"), t(" = asin("), d(rs), t(" / "), d(ks), t(") = asin("), d(num(r / k, 4)), t(") = "), d(deg(th, 3))],
+        ],
+    }
+}
+
+pub fn sections(a: &Analysis) -> Vec<Section> {
+    let mut out = vec![];
+    let video = a.track.is_some();
+    let grid = a.detect.map(|x| x.side).unwrap_or(a.w.min(a.h) as f64);
+
+    // 1. footage
+    let kind = match a.kind {
+        Kind::Fisheye => "fisheye or fulldome video",
+        Kind::Equirect => "360 equirectangular video",
+        Kind::Photo => "one stacked trail photo",
+    };
+    out.push(Section {
+        title: "Footage".into(),
+        what: "What was read.".into(),
+        blocks: vec![Block::Rows(vec![
+            ("Input".into(), vec![t(a.input.clone())]),
+            ("Kind".into(), vec![if a.kind_auto { m(format!("{kind} (from the frames)")) } else { g(format!("{kind} (chosen)")) }]),
+            ("Frames".into(), vec![m(sep(a.frames))]),
+            ("Frame size".into(), vec![m(format!("{} × {} px", sep(a.w), sep(a.h)))]),
+        ])],
+        details: vec![],
+    });
+
+    // 2. stars found
+    let mut det = vec![];
+    if let Some(x) = a.detect {
+        det.push(Block::Rows(vec![
+            ("Detection grid".into(), vec![t(format!("{} px (frames averaged {} × {})", num(x.side, 0), x.factor, x.factor))]),
+            ("Threshold".into(), vec![t(format!("{} of 255", x.threshold))]),
+            ("Head size".into(), vec![t(format!("{} to {} px", x.area_min, x.area_max))]),
+            ("Pair distance".into(), vec![t(format!("below {} px", num(x.max_dist, 0)))]),
+        ]));
+    }
+    let stars = match (&a.track, &a.photo) {
+        (Some(tr), _) => vec![m(sep(a.heads_total)), t(" star positions found; "), m(sep(tr.pairs)), t(format!(" matched {} frames apart.", a.detect.map_or(5, |x| x.step)))],
+        (_, Some(p)) => vec![m(sep(p.points)), t(" streak points measured in the photo.")],
+        _ => vec![],
+    };
+    out.push(Section {
+        title: "Stars found".into(),
+        what: if video { "Each frame minus the frame before it leaves the newest piece of every trail: the star heads." } else { "The direction of the streaks at every clear point of the photo." }.into(),
+        blocks: vec![Block::Sentence(stars)],
+        details: det,
+    });
+
+    // 3. lens
+    let px_unit = if video { format!("px on the {} px grid", num(grid, 0)) } else { "deg".into() };
+    match a.cam {
+        Cam::Fisheye(f) => {
+            let r = (a.pole_px.0 - f.cx).hypot(a.pole_px.1 - f.cy);
+            let mut blocks = vec![Block::Rows(vec![
+                (
+                    "Lens rule".into(),
+                    vec![
+                        d(f.model.name()),
+                        t(match (a.lens_auto, a.lenses.len() > 1) {
+                            (true, true) => " (picked by the stars from four rules)",
+                            (false, _) => " (chosen)",
+                            _ => "",
+                        }),
+                    ],
+                ),
+                ("Centre (cx, cy)".into(), vec![d(format!("{}, {} px", num(f.cx, 1), num(f.cy, 1)))]),
+                ("Scale k".into(), vec![d(format!("{} px", num(f.k, 1)))]),
+                ("Field across the frame".into(), vec![d(deg(a.fov_deg().unwrap_or(0.0), 1))]),
+            ])];
+            let mut fl = vec![
+                vec![v("r"), t(" = √(("), v("x"), t(" − "), v("cx"), t(")² + ("), v("y"), t(" − "), v("cy"), t(")²)")],
+                vec![t(format!("worked example, the pole pixel ({}, {}) px:", num(a.pole_px.0, 1), num(a.pole_px.1, 1)))],
+                vec![
+                    v("r"),
+                    t(" = √(("),
+                    d(num(a.pole_px.0, 1)),
+                    t(" − "),
+                    d(num(f.cx, 1)),
+                    t(")² + ("),
+                    d(num(a.pole_px.1, 1)),
+                    t(" − "),
+                    d(num(f.cy, 1)),
+                    t(")²) = "),
+                    d(format!("{} px", num(r, 1))),
+                ],
+            ];
+            let tl = theta_lines(f.model, r, f.k);
+            fl.insert(1, tl[0].clone());
+            fl.push(tl[1].clone());
+            blocks.push(Block::Sentence(vec![t("Where θ is solved for each pixel:")]));
+            blocks.push(Block::Formula(fl));
+            if a.lenses.len() > 1 {
+                let ch = a.lens_chosen.unwrap_or(0);
+                let rows: Vec<Spans> = a
+                    .lenses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| vec![t(r.model.name()), t(r.model.formula()), d(format!("{} {}", num(r.median, 3), a.miss_unit)), t(if i == ch { "chosen" } else { "" })])
+                    .collect();
+                blocks.push(Block::Table(vec!["lens rule".into(), "r(θ)".into(), "median miss".into(), "".into()], rows, Some(ch)));
+                blocks.push(Block::Sentence(vec![t(if video {
+                    format!("Median miss: how far the predicted star position lands from where the star was seen 5 frames later ({px_unit}).")
+                } else {
+                    "Median miss: how far, in degrees, the predicted streak direction turns from the measured one.".into()
+                })]));
+            }
+            let mut details = vec![];
+            if a.lenses.len() > 1 {
+                details.push(Block::Table(
+                    vec!["lens rule".into(), "p75".into(), "cx".into(), "cy".into(), "k".into(), "field".into(), "pole from axis".into()],
+                    a.lenses
+                        .iter()
+                        .map(|r| vec![t(r.model.name()), d(num(r.p75, 3)), d(num(r.cx, 1)), d(num(r.cy, 1)), d(num(r.k, 1)), d(deg(r.fov_deg, 1)), d(deg(r.pole_from_axis_deg, 2))])
+                        .collect(),
+                    a.lens_chosen,
+                ));
+                details.push(Block::Sentence(vec![t(format!("Median miss ({}) in 16 rings from the centre, each 1/16 of the image-circle radius:", a.miss_unit))]));
+                details.push(Block::Table(
+                    std::iter::once("lens rule".to_string()).chain((1..=16).map(|i| i.to_string())).collect(),
+                    a.lenses
+                        .iter()
+                        .map(|r| std::iter::once(t(r.model.name())).chain(r.by_radius.iter().map(|x| d(x.map_or("-".into(), |x| num(x, 2))))).collect())
+                        .collect(),
+                    a.lens_chosen,
+                ));
+            }
+            if let Some(p) = &a.photo {
+                details.push(Block::Rows(vec![("Lens from".into(), vec![t(p.lens_from.clone())])]));
+            }
+            out.push(Section {
+                title: "The lens: an angle θ for every pixel".into(),
+                what: "The lens rule turns the distance r of a pixel from the image centre into its angle θ from the lens axis.".into(),
+                blocks,
+                details,
+            });
+        }
+        Cam::Equirect(_) => out.push(Section {
+            title: "The 360 frame: an angle for every pixel".into(),
+            what: "A 360 frame needs no lens rule: the column is the azimuth and the row is the altitude.".into(),
+            blocks: vec![Block::Formula(vec![
+                vec![v("azimuth"), t(" = ("), v("x"), t(" + 0.5) / "), v("width"), t(" × 360°")],
+                vec![v("altitude"), t(" = 90° − ("), v("y"), t(" + 0.5) / "), v("height"), t(" × 180°")],
+            ])],
+            details: vec![],
+        }),
+    }
+
+    // 4. pole and latitude
+    let which = match a.sky.south {
+        Some(true) => "south celestial pole",
+        Some(false) => "north celestial pole",
+        None => "celestial pole",
+    };
+    let mut rows = vec![
+        (
+            "Pole in view".into(),
+            vec![d(which), t(if a.track.is_some() { " (from the sense of rotation)" } else if a.sky.south.is_some() { " (from the latitude given)" } else { "" })],
+        ),
+        ("Pole pixel".into(), vec![d(format!("({}, {}) px", num(a.pole_px.0, 1), num(a.pole_px.1, 1)))]),
+    ];
+    let equirect = matches!(a.cam, Cam::Equirect(_));
+    let mut blocks = vec![];
+    let mut details = vec![];
+    if let Some(e) = &a.lat_est {
+        let pa = 90.0 - e.deg.abs();
+        if equirect {
+            rows.push(("Pole altitude".into(), vec![d(deg(e.deg.abs(), 3))]));
+        } else {
+            rows.push(("Pole angle from the lens axis".into(), vec![d(deg(pa, 3))]));
+        }
+        blocks.push(Block::Rows(rows));
+        blocks.push(Block::Formula(if equirect {
+            vec![vec![v("latitude"), t(" = altitude of the pole = "), d(lat_text(e.deg, e.sign_known, 3))]]
+        } else {
+            vec![
+                vec![t("camera pointed straight up: "), v("latitude"), t(" = 90° − "), v("pole angle")],
+                vec![v("latitude"), t(" = 90° − "), d(deg(pa, 3)), t(" = "), d(lat_text(e.deg, e.sign_known, 3))],
+            ]
+        }));
+        let mut lr = vec![(
+            if equirect { "Latitude from the stars".to_string() } else { "Latitude from the stars (camera pointed straight up)".to_string() },
+            vec![d(lat_text(e.deg, e.sign_known, 3)), t(" ± "), d(deg(e.sd_deg, 3)), t(format!(" (1 sd, {} resamples)", e.resamples))],
+        )];
+        if let Some(l) = a.lat_given {
+            lr.push(("Latitude given".into(), vec![g(lat_text(l, true, 3))]));
+            let diff = if e.sign_known { e.deg - l } else { e.deg.abs() - l.abs() };
+            lr.push(("Difference".into(), vec![d(deg(diff.abs(), 3)), t(" = "), d(format!("{} km", num(diff.abs() * KM_PER_DEG, 1))), t(" (1° = 111.2 km)")]));
+        }
+        lr.push(("Zenith used".into(), vec![t(a.sky.zenith_from.clone())]));
+        blocks.push(Block::Rows(lr));
+        details.push(Block::Rows(vec![
+            ("Bootstrap".into(), vec![t(e.method.clone())]),
+            ("95 % range of |latitude|".into(), vec![d(format!("{} to {}", deg(e.lo_deg, 3), deg(e.hi_deg, 3)))]),
+        ]));
+    } else {
+        blocks.push(Block::Rows(rows));
+    }
+    if let Some(tr) = &a.track {
+        let step = a.detect.map_or(5, |x| x.step);
+        details.push(Block::Rows(vec![
+            ("Axis angles u, w".into(), vec![d(format!("{} rad, {} rad", num(tr.u, 5), num(tr.w, 5)))]),
+            ("Turn".into(), vec![d(format!("{} rad per {step} frames = {} per frame", num(tr.a, 6), deg((tr.a / step as f64).abs().to_degrees(), 4)))]),
+            ("Fit miss".into(), vec![d(format!("median {} px, p75 {} px, p90 {} px", num(tr.median_px, 3), num(tr.p75_px, 3), num(tr.p90_px, 3)))]),
+        ]));
+    }
+    out.push(Section {
+        title: "The pole and the latitude".into(),
+        what: if equirect {
+            "The pole is the fixed point the sky turns about. In a level 360 frame its altitude is the latitude."
+        } else {
+            "The pole is the fixed point the sky turns about. With the camera pointed straight up, its angle from the lens axis gives the latitude."
+        }
+        .into(),
+        blocks,
+        details,
+    });
+
+    // 5. rotation test
+    if let Some(gt) = &a.gaps {
+        let head: Vec<String> = std::iter::once(String::new()).chain(gt.gaps.iter().map(|x| format!("{x} frames"))).collect();
+        let row = |name: &str, src: Src, v: &[Option<crate::track::GapResult>]| -> Spans {
+            std::iter::once((name.to_string(), src))
+                .chain(v.iter().map(|r| match r {
+                    Some(r) => (format!("{} px · {} % found", num(r.median_px, 3), num(r.matched * 100.0, 0)), src),
+                    None => ("too few".into(), src),
+                }))
+                .collect()
+        };
+        out.push(Section {
+            title: "One rotation for every star".into(),
+            what: "If every star turns about one fixed pole and keeps its distance from the others, one rotation keeps predicting where each star is, even 90 frames later.".into(),
+            blocks: vec![
+                Block::Table(head, vec![row("footage", Src::Measured, &gt.real), row("fixed sky", Src::Fixed, &gt.fixed), row("drifting sky", Src::Drift, &gt.drift)], None),
+                Block::Sentence(vec![t(format!(
+                    "Miss: the median distance between the predicted and the found position ({px_unit}). Found: the share of stars with a star within {} px of the prediction.",
+                    num(gt.radius_px, 0)
+                ))]),
+            ],
+            details: vec![Block::Table(
+                vec!["".into(), "gap".into(), "pairs".into(), "p75".into()],
+                [("footage", Src::Measured, &gt.real), ("fixed sky", Src::Fixed, &gt.fixed), ("drifting sky", Src::Drift, &gt.drift)]
+                    .iter()
+                    .flat_map(|(n, s, v)| {
+                        gt.gaps.iter().zip(v.iter()).filter_map(move |(gap, r)| r.as_ref().map(|r| vec![(n.to_string(), *s), (gap.to_string(), *s), (sep(r.pairs), *s), (format!("{} px", num(r.p75_px, 3)), *s)]))
+                    })
+                    .collect(),
+                None,
+            )],
+        });
+    }
+
+    // 6. slope
+    let s = &a.slope;
+    out.push(Section {
+        title: "Trail slope".into(),
+        what: "Laid out by declination, a star that keeps its distance from the pole draws a level line. The slope is the tilt of the trails, in degrees of declination per degree turned (°/°).".into(),
+        blocks: vec![Block::Rows(vec![
+            ("Real trails".into(), vec![m(format!("{}°/°", num(s.real.median, 4))), t(" (median)")]),
+            ("Simulated fixed sky".into(), vec![(format!("{}°/°", num(s.fixed.median, 4)), Src::Fixed), t(" (every star keeps its declination)")]),
+            ("Simulated drifting sky".into(), vec![(format!("{}°/°", num(s.drift.median, 4)), Src::Drift), t(format!(" (declination moves {}° per degree turned)", num(s.drift_rate, 2)))]),
+        ])],
+        details: vec![Block::Rows(vec![
+            ("p90".into(), vec![m(num(s.real.p90, 4)), t(" / "), (num(s.fixed.p90, 4), Src::Fixed), t(" / "), (num(s.drift.p90, 4), Src::Drift)]),
+            ("Pixels measured".into(), vec![m(sep(s.real.n)), t(" / "), (sep(s.fixed.n), Src::Fixed), t(" / "), (sep(s.drift.n), Src::Drift)]),
+            ("Layout".into(), vec![t(format!("{} × {} px, top {}, blur sigmas {} and {} px", sep(s.layout_w), sep(s.layout_h), deg(a.sky.dec_top, 0), num(s.sigma_pre, 0), num(s.sigma_tensor, 0)))]),
+            ("Controls".into(), vec![t(format!("{} stars, seed {}; {}", s.stars, s.seed, a.sim_note))]),
+        ])],
+    });
+    for n in &a.notes {
+        if let Some(last) = out.last_mut() {
+            last.details.push(Block::Rows(vec![("Note".into(), vec![t(n.clone())])]));
+        }
+    }
+    out
+}
+
+/// One neutral verdict built from the numbers.
+pub fn verdict(a: &Analysis) -> Spans {
+    let s = &a.slope;
+    let (r, f, dr) = (s.real.median, s.fixed.median, s.drift.median);
+    let mut o = if r <= s.fixed.p90 && r < dr / 4.0 {
+        vec![t("The trails measure like the fixed sky: one fixed pole, fixed separations. ")]
+    } else if (r - f).abs() <= (r - dr).abs() {
+        vec![t("The trail slope is closer to the fixed sky than to the drifting sky. ")]
+    } else {
+        vec![t("The trail slope is closer to the drifting sky than to the fixed sky. ")]
+    };
+    o.extend([t("Slope "), m(format!("{}°/°", num(r, 4))), t(" against "), (format!("{}°/°", num(f, 4)), Src::Fixed), t(" for the fixed sky and "), (format!("{}°/°", num(dr, 4)), Src::Drift), t(" for the drifting sky.")]);
+    if let Some(gt) = &a.gaps {
+        if let (Some(gap), Some(Some(rr)), Some(Some(dd))) = (gt.gaps.last(), gt.real.last(), gt.drift.last()) {
+            o.extend([t(format!(" Over {gap} frames one rotation misses by ")), m(format!("{} px", num(rr.median_px, 2))), t("; the drifting sky misses by "), (format!("{} px", num(dd.median_px, 2)), Src::Drift), t(".")]);
+        }
+    }
+    o
+}
+
+/// Plain or coloured (ANSI) text of the results page; `details` adds the technical extras.
+pub fn text(a: &Analysis, color: bool, details: bool) -> String {
+    let paint = |sp: &(String, Src)| -> String {
+        match (color, sp.1.rgb()) {
+            (true, Some(c)) => format!("\x1b[38;2;{};{};{}m{}\x1b[0m", c[0], c[1], c[2], sp.0),
+            _ => sp.0.clone(),
+        }
+    };
+    let bold = |s: &str| if color { format!("\x1b[1m{s}\x1b[0m") } else { s.to_string() };
+    let dim = |s: &str| if color { format!("\x1b[2m{s}\x1b[0m") } else { s.to_string() };
+    let line = |sp: &Spans| sp.iter().map(paint).collect::<String>();
+    let mut o = String::new();
+    if color {
+        o += &LEGEND.iter().map(|(l, s)| paint(&(format!("■ {l}"), *s))).collect::<Vec<_>>().join("   ");
+        o += "\n\n";
+    }
+    let block = |b: &Block, ind: &str| -> String {
+        let mut o = String::new();
+        match b {
+            Block::Rows(rows) => {
+                let wl = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(0);
+                for (l, v) in rows {
+                    o += &format!("{ind}{:<wl$}  {}\n", l, line(v));
+                }
+            }
+            Block::Formula(lines) => {
+                for l in lines {
+                    o += &format!("{ind}│ {}\n", line(l));
+                }
+            }
+            Block::Sentence(sp) => o += &format!("{ind}{}\n", line(sp)),
+            Block::Table(head, rows, mark) => {
+                let n = head.len();
+                let w: Vec<usize> = (0..n).map(|c| rows.iter().map(|r| r.get(c).map_or(0, |x| x.0.chars().count())).chain([head[c].chars().count()]).max().unwrap_or(0)).collect();
+                o += &format!("{ind}  {}\n", (0..n).map(|c| format!("{:<w$}", head[c], w = w[c])).collect::<Vec<_>>().join("  "));
+                for (i, r) in rows.iter().enumerate() {
+                    let cells: Vec<String> = (0..n).map(|c| r.get(c).map_or(" ".repeat(w[c]), |x| paint(&(format!("{:<w$}", x.0, w = w[c]), x.1)))).collect();
+                    o += &format!("{ind}{} {}\n", if Some(i) == *mark { "*" } else { " " }, cells.join("  "));
+                }
+            }
+        }
+        o
+    };
+    for (i, s) in sections(a).iter().enumerate() {
+        o += &format!("{}\n", bold(&format!("{}. {}", i + 1, s.title)));
+        o += &format!("{}\n", dim(&s.what));
+        for b in &s.blocks {
+            o += &block(b, "   ");
+        }
+        if details && !s.details.is_empty() {
+            o += &format!("   {}\n", dim("details"));
+            for b in &s.details {
+                o += &block(b, "     ");
+            }
+        }
+        o += "\n";
+    }
+    o += &format!("{}\n{}\n", bold("Verdict"), line(&verdict(a)));
+    o
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// HTML of the results page (styles in `HTML_CSS`).
+pub fn html(a: &Analysis) -> String {
+    let span = |sp: &(String, Src)| if sp.1 == Src::Text { esc(&sp.0) } else { format!(r#"<span class="{}">{}</span>"#, sp.1.class(), esc(&sp.0)) };
+    let line = |sp: &Spans| sp.iter().map(span).collect::<String>();
+    let block = |b: &Block| -> String {
+        match b {
+            Block::Rows(rows) => format!("<table class=\"kv\">{}</table>", rows.iter().map(|(l, v)| format!("<tr><th>{}</th><td>{}</td></tr>", esc(l), line(v))).collect::<String>()),
+            Block::Formula(lines) => format!("<pre class=\"formula\">{}</pre>", lines.iter().map(|l| line(l)).collect::<Vec<_>>().join("\n")),
+            Block::Sentence(sp) => format!("<p>{}</p>", line(sp)),
+            Block::Table(head, rows, mark) => format!(
+                "<div class=\"scroll\"><table class=\"grid\"><tr>{}</tr>{}</table></div>",
+                head.iter().map(|h| format!("<th>{}</th>", esc(h))).collect::<String>(),
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, r)| format!("<tr{}>{}</tr>", if Some(i) == *mark { " class=\"mark\"" } else { "" }, r.iter().map(|c| format!("<td>{}</td>", span(c))).collect::<String>()))
+                    .collect::<String>()
+            ),
+        }
+    };
+    let mut o = String::from("<div class=\"results\"><p class=\"legend\">");
+    o += &LEGEND.iter().map(|(l, s)| format!(r#"<span class="{}">■</span> {}"#, s.class(), esc(l))).collect::<Vec<_>>().join(" &nbsp; ");
+    o += r#" &nbsp; <code class="formula-key">formula</code></p>"#;
+    for (i, s) in sections(a).iter().enumerate() {
+        o += &format!("<section><h3>{}. {}</h3><p class=\"what\">{}</p>", i + 1, esc(&s.title), esc(&s.what));
+        for b in &s.blocks {
+            o += &block(b);
+        }
+        if !s.details.is_empty() {
+            o += "<details><summary>Details</summary>";
+            for b in &s.details {
+                o += &block(b);
+            }
+            o += "</details>";
+        }
+        o += "</section>";
+    }
+    o += &format!("<section class=\"verdict\"><h3>Verdict</h3><p>{}</p></section></div>", line(&verdict(a)));
+    o
+}
+
+pub const HTML_CSS: &str = r#"
+.results { background:#16171c; color:#e6e6ea; border-radius:10px; padding:16px 20px; margin:16px 0; }
+.results h3 { margin:18px 0 2px; font-size:1.1rem; color:#ffffff; }
+.results .what { color:#a9a9b3; margin:0 0 8px; }
+.results .legend { font-size:0.9rem; color:#c9c9d1; }
+.results .m { color:#6ed2e6; } .results .d { color:#ffa546; } .results .g { color:#9a9aa2; }
+.results .v { color:#c3a6ff; font-weight:600; } .results .fx { color:#4f8fd6; } .results .dr { color:#f05f5a; }
+.results table { border-collapse:collapse; margin:6px 0; }
+.results th, .results td { padding:3px 14px 3px 0; text-align:left; border-bottom:1px solid #2c2d35; font-weight:normal; }
+.results table.kv th { color:#a9a9b3; }
+.results table.grid th { color:#a9a9b3; }
+.results tr.mark td { background:#2a2414; }
+.results pre.formula, .results code.formula-key { background:#0d0e12; border:1px solid #2c2d35; border-radius:6px; color:#e6e6ea; font-family:ui-monospace, monospace; }
+.results pre.formula { padding:10px 12px; overflow-x:auto; }
+.results code.formula-key { padding:1px 6px; }
+.results details { margin:6px 0 4px; } .results summary { cursor:pointer; color:#a9a9b3; }
+.results .scroll { overflow-x:auto; }
+.results .verdict p { font-size:1.05rem; }
+"#;

@@ -12,18 +12,20 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--fov DEG] [--center X,Y] [--credit TEXT]
+                            [--fov DEG] [--center X,Y] [--credit TEXT] [--details]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
   --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
-  --lat: latitude of the camera in degrees (south negative). Fisheye: sets the zenith. Equirect: not needed.
+  --lat: latitude of the camera in degrees (south negative). Blank: measured from the stars (camera pointed straight up).
+         Given: sets the zenith (fisheye) and is shown next to the latitude from the stars.
   --out: output folder (default: star_trails_out next to the input).
   --size: size of the 360 frame and the declination layout (default 3200x1600).
   --step: frame gap of the head pairs (default 5).
   --lens: fisheye lens model (default auto: fit all four, keep the lowest median miss).
   --dec-top: declination at the top of the layouts (default: top of the covered sky, rounded up to 10 deg).
   --fov, --center: photo mode, fisheye: lens field across the shorter side of the frame, and lens centre.
-  --credit: footage credit printed in the report.";
+  --credit: footage credit printed in the report.
+  --details: also print the technical extras of each section.";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
     let (a, b) = s.split_once(sep).ok_or(format!("{what}: expected two numbers separated by '{sep}'"))?;
@@ -39,10 +41,12 @@ fn cli(a: &[String]) -> Result<(), String> {
     match a[0].as_str() {
         "analyze" => {
             let mut o = Opts::default();
-            let (mut input, mut out) = (None, None);
+            let (mut input, mut out, mut details) = (None, None, false);
             let mut it = a[1..].iter();
             while let Some(x) = it.next() {
-                if let Some(k) = x.strip_prefix("--") {
+                if x == "--details" {
+                    details = true;
+                } else if let Some(k) = x.strip_prefix("--") {
                     let (k, v) = match k.split_once('=') {
                         Some((k, v)) => (k.to_string(), v.to_string()),
                         None => (k.to_string(), it.next().ok_or(format!("--{k} needs a value"))?.clone()),
@@ -77,9 +81,8 @@ fn cli(a: &[String]) -> Result<(), String> {
             let out = out.unwrap_or_else(|| default_out(&input));
             let t0 = std::time::Instant::now();
             let r = analyze(&input, &o, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))?;
-            for l in r.lines() {
-                println!("{l}");
-            }
+            use std::io::IsTerminal;
+            print!("{}", star_trails::results::text(&r, std::io::stdout().is_terminal(), details));
             for p in r.write(&out)? {
                 println!("wrote {}", p.display());
             }

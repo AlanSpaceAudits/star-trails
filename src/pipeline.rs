@@ -4,7 +4,7 @@ use crate::camera::{angle, Cam, Equirect, Fisheye, Lens};
 use serde::Serialize;
 use crate::imgproc::{histogram, load_gray, load_rgb};
 use crate::photo::{self, PhotoFit};
-use crate::sky::{self, Sky};
+use crate::sky::{self, LatEstimate, Sky};
 use crate::slope::{self, SlopeTest};
 use crate::track::{self, Detect, GapResult, Model, TrackFit};
 use image::RgbImage;
@@ -109,6 +109,9 @@ pub struct Analysis {
     pub lens_auto: bool,
     pub miss_unit: &'static str,
     pub gaps: Option<GapTest>,
+    /// Latitude from the footage: camera pointed straight up (fisheye) or level (360 frame).
+    pub lat_est: Option<LatEstimate>,
+    pub lat_given: Option<f64>,
     pub cam: Cam,
     pub sky: Sky,
     pub pole_px: (f64, f64),
@@ -220,6 +223,8 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let (mut track, mut photo, mut detect, mut heads_total) = (None, None, None, 0);
     let (mut lenses, mut lens_chosen, mut miss_unit) = (vec![], None, "px");
     let mut gap_input = None;
+    let boot: Vec<crate::camera::V3>;
+    let boot_method: String;
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
         LensRow { model: l, median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
@@ -234,6 +239,9 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             lens_chosen = Some(best);
         }
         let p = fits.into_iter().nth(best).unwrap();
+        progress("latitude: bootstrap of the pole (50 resamples)", 0.4);
+        boot = photo::bootstrap_axes(&p, 50, 7);
+        boot_method = format!("50 resamples of the {} streak points, drawn with replacement; lens fixed, pole fitted again for each", sep(p.points));
         let r = (p.cam, p.s, None);
         photo = Some(p);
         r
@@ -271,6 +279,13 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             Cam::Fisheye(c) => Cam::Fisheye(Fisheye { cx: c.cx * fd, cy: c.cy * fd, k: c.k * fd, model: c.model }),
             Cam::Equirect(_) => Cam::Equirect(Equirect { w, h }),
         };
+        progress("latitude: bootstrap of the pole (50 resamples)", 0.55);
+        boot = track::bootstrap_axes(&pr, model, &t.q, 50, 7);
+        boot_method = format!(
+            "50 resamples of the {} pairs, drawn with replacement; {} pole fitted again for each",
+            sep(pr.len()),
+            if equirect { "360 frame," } else { "lens rule fixed; lens centre, scale and" }
+        );
         let r = (full, t.s, Some(t.a));
         gap_input = Some((hs, model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side));
         detect = Some(d);
@@ -285,9 +300,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     if let Some(t) = o.dec_top {
         sky.dec_top = t;
     }
-    if kind != Kind::Equirect && o.lat.is_none() && !matches!(cam, Cam::Equirect(_)) {
-        notes.push("No latitude given: the lens axis is taken as the zenith for the 360 frame.".into());
-    }
+    let lat_est = Some(LatEstimate::new(s, sky.south, &boot, boot_method));
     if let (Some(l), Some(south)) = (o.lat, sky.south) {
         if turn.is_some() && (l < 0.0) != south {
             notes.push(format!(
@@ -361,6 +374,8 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         lens_auto: o.lens.is_none(),
         miss_unit,
         gaps,
+        lat_est,
+        lat_given: o.lat,
         cam,
         sky,
         pole_px,
@@ -387,68 +402,6 @@ impl Analysis {
             Cam::Fisheye(f) => Some(f.fov_deg(self.w.min(self.h))),
             Cam::Equirect(_) => None,
         }
-    }
-
-    /// Key numbers as text lines (CLI output and the Numbers tab).
-    pub fn lines(&self) -> Vec<String> {
-        let mut l = vec![
-            format!("Input            {}", self.input),
-            format!("Kind             {}{}", self.kind.name(), if self.kind_auto { " (detected)" } else { "" }),
-            format!("Frames           {} at {} x {} px", self.frames, self.w, self.h),
-        ];
-        if let Some(t) = &self.track {
-            l.push(format!("Heads            {} in {} frame differences", self.heads_total, self.frames.saturating_sub(1)));
-            if let Some(d) = self.detect {
-                l.push(format!("Detection grid   {} px (frames averaged {} x {}), threshold {}, blobs {}..{} px, pairs closer than {:.0} px", d.side, d.factor, d.factor, d.threshold, d.area_min, d.area_max, d.max_dist));
-            }
-            l.push(format!("Pairs            {} (frame k vs k + {}, k step 3)", t.pairs, self.detect.map_or(5, |d| d.step)));
-            l.push(format!("Residual         median {:.3} px, p90 {:.3} px (detection grid)", t.median_px, t.p90_px));
-            l.push(format!("Axis             u {:.5} rad, w {:.5} rad, turn {:.6} rad per {} frames", t.u, t.w, t.a, self.detect.map_or(5, |d| d.step)));
-        }
-        if let Some(p) = &self.photo {
-            l.push(format!("Streak points    {}", p.points));
-            l.push(format!("Direction error  median {:.3} deg, p90 {:.3} deg", p.median_deg, p.p90_deg));
-            l.push(format!("Lens from        {}", p.lens_from));
-        }
-        if let Cam::Fisheye(f) = self.cam {
-            l.push(format!(
-                "Lens             {} ({}), cx {:.2} px, cy {:.2} px, k {:.2} px, field {:.1} deg across the frame",
-                f.model.name(),
-                f.model.formula(),
-                f.cx,
-                f.cy,
-                f.k,
-                self.fov_deg().unwrap_or(0.0)
-            ));
-        }
-        l.extend(self.lens_lines());
-        l.extend(self.gap_lines());
-        let which = match self.sky.south {
-            Some(true) => "south celestial pole",
-            Some(false) => "north celestial pole",
-            None => "celestial pole (north or south not known)",
-        };
-        l.push(format!("Visible pole     {which} at pixel ({:.2}, {:.2})", self.pole_px.0, self.pole_px.1));
-        match self.cam {
-            Cam::Fisheye(_) => l.push(format!("Pole angle       {:.3} deg from the lens axis", self.pole_axis_deg)),
-            Cam::Equirect(_) => l.push(format!("Pole altitude    {:.3} deg", self.sky.pole_alt_deg)),
-        }
-        match (self.sky.lat_deg, self.sky.lat_measured) {
-            (Some(v), true) => l.push(format!("Latitude         {v:.3} deg (altitude of the pole)")),
-            (Some(v), false) => l.push(format!("Latitude         {v} deg (given)")),
-            _ => {}
-        }
-        l.push(format!("Zenith           {}", self.sky.zenith_from));
-        let s = &self.slope;
-        l.push(format!("Slope test       declination layout {} x {}, top {:.0} deg", s.layout_w, s.layout_h, self.sky.dec_top));
-        l.push(format!("  real trails    median {:.4}, p90 {:.4} ({} px)", s.real.median, s.real.p90, s.real.n));
-        l.push(format!("  fixed sky      median {:.4}, p90 {:.4} ({} px)", s.fixed.median, s.fixed.p90, s.fixed.n));
-        l.push(format!("  drift {:.2}     median {:.4}, p90 {:.4} ({} px)", s.drift_rate, s.drift.median, s.drift.p90, s.drift.n));
-        l.push(format!("  control        {}", self.sim_note));
-        for n in &self.notes {
-            l.push(format!("Note             {n}"));
-        }
-        l
     }
 
     /// The lens-model table and the miss against radius.
@@ -518,6 +471,8 @@ impl Analysis {
             "photo_fit": self.photo,
             "lens_models": {"unit": self.miss_unit, "chosen": self.lens_chosen.map(|i| self.lenses[i].model.name()), "auto": self.lens_auto, "rows": self.lenses},
             "rotation_test": self.gaps,
+            "latitude_from_stars": self.lat_est,
+            "latitude_given": self.lat_given,
             "camera": self.cam,
             "fov_deg": self.fov_deg(),
             "sky": self.sky,
@@ -561,4 +516,33 @@ impl Analysis {
             (format!("{s}_declination_circles.png"), &self.cel_circles),
         ]
     }
+}
+
+/// Whole number with thousands separators.
+pub fn sep(n: usize) -> String {
+    let d = n.to_string();
+    let mut o = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            o.push(',');
+        }
+        o.push(c);
+    }
+    o
+}
+
+/// Number with `dp` decimals and thousands separators.
+pub fn num(x: f64, dp: usize) -> String {
+    if !x.is_finite() {
+        return "-".into();
+    }
+    let t = format!("{:.*}", dp, x.abs());
+    let (int, frac) = t.split_once('.').map_or((t.as_str(), None), |(a, b)| (a, Some(b)));
+    let mut o = if x < 0.0 && t.chars().any(|c| c.is_ascii_digit() && c != '0') { "-".to_string() } else { String::new() };
+    o += &sep(int.parse::<usize>().unwrap_or(0));
+    if let Some(f) = frac {
+        o.push('.');
+        o += f;
+    }
+    o
 }

@@ -57,7 +57,8 @@ fn fmt_tick(v: f64) -> String {
 
 pub fn html(a: &Analysis, imgs: &[String]) -> String {
     let s = &a.slope;
-    let numbers = a.lines().iter().map(|l| esc(l)).collect::<Vec<_>>().join("\n");
+    let numbers = crate::results::html(a);
+    let results_css = crate::results::HTML_CSS;
     let resid = hist_svg(&[("residual", "#4f8fd6", &a.resid_hist)], 0.0, 40.0, &format!("residual ({}), values above 40 in the last bin", a.resid_unit));
     let slopes = hist_svg(
         &[("real trails", "#e0a020", &s.real.hist), ("fixed sky", "#4f8fd6", &s.fixed.hist), ("drift 0.25", "#d0506a", &s.drift.hist)],
@@ -95,8 +96,8 @@ The difference is blurred, thresholded at {:.0} (of 255), and split into connect
 The fit moves the parameters until the projected point lands on the second head for all pairs at once.</p>
 <pre>s  = (sin u cos w, sin u sin w, cos u)
 v' = v cos a + (s x v) sin a + s (s . v)(1 - cos a)          (Rodrigues)
-fisheye, equidistant: theta = hypot(x - cx, y - cy) / k,  phi = atan2(y - cy, x - cx)
-                      v = (sin theta cos phi, sin theta sin phi, cos theta)
+fisheye:   r = hypot(x - cx, y - cy),  θ from the lens rule (table below),  phi = atan2(y - cy, x - cx)
+           v = (sin θ cos phi, sin θ sin phi, cos θ)
 360 frame:            column to azimuth 0 .. 360 deg, row to altitude +90 .. -90 deg
 loss: soft-L1, f_scale 2 px; starts u = 30, 50, 70 deg, w every 45 deg, a = +/-0.01</pre>
 <p>Median residual: {:.3} px. 90 % of the pairs are within {:.3} px.</p>"#,
@@ -143,14 +144,16 @@ figcaption {{ color:var(--muted); font-size:0.9rem; }}
 svg.hist {{ width:100%; max-width:720px; background:var(--card); border:1px solid var(--line); border-radius:6px; }}
 svg .axis {{ stroke:var(--muted); }} svg .tick {{ fill:var(--muted); font-size:11px; }}
 table {{ border-collapse:collapse; }} td, th {{ padding:4px 12px 4px 0; text-align:left; border-bottom:1px solid var(--line); }}
-</style></head><body><main>
+{results_css}</style></head><body><main>
 <h1>Star trails: one fixed pole</h1>
 <p class="muted">{input}</p>
 <p>This report tests whether the trails in the footage are circles about one fixed pole, with every star keeping its separation from the others.
 It fits one rotation about one axis to the trails, lays the sky out by declination, and measures the slope of every trail in that layout.</p>
 
-<h2>Numbers</h2>
-<pre>{numbers}</pre>
+<h2>Results</h2>
+{numbers}
+
+<h2>How it was measured</h2>
 
 {input_steps}
 
@@ -305,9 +308,9 @@ fn lens_section(a: &Analysis) -> String {
     };
     format!(
         r#"<h2>Lens model</h2>
-<p>A fisheye lens maps the angle theta from the lens axis to a distance r from the image centre. Four common mappings are compared. {how}
+<p>A fisheye lens maps the angle θ from the lens axis to a distance r from the image centre. Four common mappings are compared. {how}
 {} The miss is the distance between the predicted and the measured position ({}).</p>
-<table><tr><th>model</th><th>r(theta)</th><th>median</th><th>p75</th><th>cx</th><th>cy</th><th>k</th><th>field deg</th><th>pole from axis deg</th></tr>{rows}</table>
+<table><tr><th>model</th><th>r(θ)</th><th>median</th><th>p75</th><th>cx</th><th>cy</th><th>k</th><th>field deg</th><th>pole from axis deg</th></tr>{rows}</table>
 <p>The miss against the distance from the centre, in 16 rings. A model that fits the lens keeps the miss flat out to the edge.</p>
 {chart}"#,
         if a.lens_auto { format!("The model with the lowest median miss is used for every later step: {}.", a.lenses[ch].model.name()) } else { format!("The user chose the {} model; it is used for every later step.", a.lenses[ch].model.name()) },

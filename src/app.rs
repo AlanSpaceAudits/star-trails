@@ -33,9 +33,10 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Input, Pano, Cel, Resid, Lens, Gaps, Slopes, Numbers }
+enum Tab { Results, Input, Pano, Cel, Resid, Lens, Gaps, Slopes }
 
 const TABS: [(Tab, &str); 8] = [
+    (Tab::Results, "Results"),
     (Tab::Input, "Input + circles"),
     (Tab::Pano, "360 frame"),
     (Tab::Cel, "Declination layout"),
@@ -43,7 +44,6 @@ const TABS: [(Tab, &str); 8] = [
     (Tab::Lens, "Lens models"),
     (Tab::Gaps, "Rotation test"),
     (Tab::Slopes, "Slope histograms"),
-    (Tab::Numbers, "Numbers"),
 ];
 
 enum Msg {
@@ -84,6 +84,8 @@ struct App {
     tab: Tab,
     circles: bool,
     picker: Option<Receiver<(u8, PathBuf)>>,
+    /// Scroll offset to apply once to the results page.
+    results_scroll: Option<f32>,
 }
 
 impl Default for App {
@@ -107,9 +109,10 @@ impl Default for App {
             busy: false,
             result: None,
             tex: Tex::default(),
-            tab: Tab::Input,
+            tab: Tab::Results,
             circles: true,
             picker: None,
+            results_scroll: None,
         }
     }
 }
@@ -232,8 +235,8 @@ impl App {
                     done = true;
                 }
                 Msg::Done(a) => {
-                    self.log += &a.lines().join("\n");
-                    self.log += "\n";
+                    self.log += &star_trails::results::text(&a, false, false);
+                    self.tab = Tab::Results;
                     self.tex = Tex {
                         input: Some(texture(ctx, "input", &a.input_circles)),
                         pano: Some(texture(ctx, "pano", &a.pano)),
@@ -318,7 +321,7 @@ impl App {
                 .response
                 .labelled_by(r.id);
             ui.end_row();
-            field(ui, "Latitude (deg)", &mut self.lat, "south negative; blank: lens axis is the zenith");
+            field(ui, "Latitude (deg, S negative)", &mut self.lat, "blank: measure it from the stars (camera pointed straight up)");
             field(ui, "Output size", &mut self.size, "W x H");
             field(ui, "Pair step (frames)", &mut self.step, "5");
             field(ui, "Top declination (deg)", &mut self.dec_top, "blank: top of the covered sky");
@@ -355,6 +358,97 @@ impl App {
         ui.label(format!("Residual of each pair ({}); values above 40 are in the last bin.", a.resid_unit));
         Plot::new("resid").x_axis_label(format!("residual ({})", a.resid_unit)).y_axis_label("share of pairs").legend(Legend::default()).show(ui, |p| {
             p.bar_chart(BarChart::new("residual", bars).color(BLUE));
+        });
+    }
+
+    fn results_tab(&mut self, ui: &mut egui::Ui) {
+        let scroll = self.results_scroll.take();
+        use star_trails::results::{sections, verdict, Block, Spans, Src, LEGEND};
+        let Some(a) = &self.result else { return };
+        let col = |s: Src| s.rgb().map_or(Color32::from_gray(225), |c| Color32::from_rgb(c[0], c[1], c[2]));
+        let job = |sp: &Spans, mono: bool, size: f32| {
+            let mut j = egui::text::LayoutJob::default();
+            for (txt, s) in sp {
+                let font = if mono { egui::FontId::monospace(size) } else { egui::FontId::proportional(size) };
+                j.append(txt, 0.0, egui::TextFormat { font_id: font, color: col(*s), ..Default::default() });
+            }
+            j
+        };
+        let block = |ui: &mut egui::Ui, b: &Block, id: String| match b {
+            Block::Rows(rows) => {
+                egui::Grid::new(id).num_columns(2).spacing([18.0, 5.0]).show(ui, |ui| {
+                    for (l, v) in rows {
+                        ui.label(RichText::new(l).color(GREY));
+                        ui.add(egui::Label::new(job(v, false, 15.0)).wrap());
+                        ui.end_row();
+                    }
+                });
+            }
+            Block::Formula(lines) => {
+                egui::Frame::new().fill(Color32::from_rgb(13, 14, 18)).stroke(egui::Stroke::new(1.0, Color32::from_gray(50))).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+                    for l in lines {
+                        ui.label(job(l, true, 14.0));
+                    }
+                });
+            }
+            Block::Sentence(sp) => {
+                ui.add(egui::Label::new(job(sp, false, 15.0)).wrap());
+            }
+            Block::Table(head, rows, mark) => {
+                egui::Grid::new(id).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                    for h in head {
+                        ui.label(RichText::new(h).color(GREY));
+                    }
+                    ui.end_row();
+                    for (i, r) in rows.iter().enumerate() {
+                        for c in r {
+                            let mut rt = RichText::new(&c.0).color(col(c.1)).size(14.5);
+                            if Some(i) == *mark {
+                                rt = rt.strong();
+                            }
+                            ui.label(rt);
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+        };
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(y) = scroll {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (l, s) in LEGEND {
+                    ui.label(RichText::new("■").monospace().color(col(s)));
+                    ui.label(RichText::new(l).color(Color32::from_gray(200)));
+                    ui.add_space(10.0);
+                }
+                ui.label(RichText::new(" formula ").monospace().background_color(Color32::from_rgb(13, 14, 18)));
+            });
+            ui.separator();
+            for (i, s) in sections(a).iter().enumerate() {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("{}. {}", i + 1, s.title)).size(19.0).strong().color(Color32::WHITE));
+                ui.add(egui::Label::new(RichText::new(&s.what).color(Color32::from_gray(170))).wrap());
+                ui.add_space(4.0);
+                for (k, b) in s.blocks.iter().enumerate() {
+                    block(ui, b, format!("r{i}_{k}"));
+                    ui.add_space(4.0);
+                }
+                if !s.details.is_empty() {
+                    egui::CollapsingHeader::new(RichText::new("Details").color(GREY)).id_salt(("details", i)).show(ui, |ui| {
+                        for (k, b) in s.details.iter().enumerate() {
+                            block(ui, b, format!("d{i}_{k}"));
+                            ui.add_space(4.0);
+                        }
+                    });
+                }
+                ui.separator();
+            }
+            ui.label(RichText::new("Verdict").size(19.0).strong().color(Color32::WHITE));
+            ui.add(egui::Label::new(job(&verdict(a), false, 16.0)).wrap());
+            ui.add_space(20.0);
         });
     }
 
@@ -465,12 +559,7 @@ impl eframe::App for App {
                 Tab::Lens => self.lens_tab(ui),
                 Tab::Gaps => self.gap_tab(ui),
                 Tab::Slopes => self.slopes(ui),
-                Tab::Numbers => {
-                    let text = self.result.as_ref().map(|a| a.lines().join("\n")).unwrap_or_default();
-                    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.add(egui::TextEdit::multiline(&mut text.as_str()).font(egui::FontId::monospace(14.0)).desired_width(f32::INFINITY));
-                    });
-                }
+                Tab::Results => self.results_tab(ui),
             }
         });
     }
@@ -508,8 +597,10 @@ mod tests {
             h.step();
         }
         assert!(h.state().result.is_some(), "{}", h.state().log);
-        for (tab, name) in [(Tab::Input, "gui_input_circles.png"), (Tab::Cel, "gui_declination_layout.png"), (Tab::Slopes, "gui_slope_histograms.png"), (Tab::Lens, "gui_lens_models.png")] {
+        h.state_mut().results_scroll = std::env::var("STAR_TRAILS_RESULTS_SCROLL").ok().and_then(|v| v.parse().ok()).or(Some(560.0));
+        for (tab, name) in [(Tab::Input, "gui_input_circles.png"), (Tab::Cel, "gui_declination_layout.png"), (Tab::Slopes, "gui_slope_histograms.png"), (Tab::Lens, "gui_lens_models.png"), (Tab::Results, "gui_results.png")] {
             h.state_mut().tab = tab;
+            h.step();
             h.step();
             h.step();
             h.render().unwrap().save(dir.join(name)).unwrap();

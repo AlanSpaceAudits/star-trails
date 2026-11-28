@@ -87,10 +87,10 @@ impl Lens {
     }
     pub fn formula(self) -> &'static str {
         match self {
-            Lens::Equidistant => "r = k theta",
-            Lens::Equisolid => "r = 2k sin(theta/2)",
-            Lens::Stereographic => "r = 2k tan(theta/2)",
-            Lens::Orthographic => "r = k sin(theta), theta up to 90 deg",
+            Lens::Equidistant => "r = kθ",
+            Lens::Equisolid => "r = 2k sin(θ/2)",
+            Lens::Stereographic => "r = 2k tan(θ/2)",
+            Lens::Orthographic => "r = k sin θ, θ up to 90°",
         }
     }
 }
