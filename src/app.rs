@@ -481,7 +481,7 @@ mod tests {
     use super::*;
 
     /// Offscreen screenshots of three tabs (wgpu, no window):
-    /// STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<dir> [STAR_TRAILS_LAT=deg STAR_TRAILS_PPP=2] cargo test --release screenshots -- --ignored
+    /// STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<dir> [STAR_TRAILS_LAT=deg STAR_TRAILS_DEC_TOP=deg STAR_TRAILS_PPP=2] cargo test --release screenshots -- --ignored
     #[test]
     #[ignore]
     fn screenshots() {
@@ -494,6 +494,7 @@ mod tests {
             App {
                 input,
                 lat: std::env::var("STAR_TRAILS_LAT").unwrap_or_default(),
+                dec_top: std::env::var("STAR_TRAILS_DEC_TOP").unwrap_or_default(),
                 size: "1600x800".into(),
                 credit: std::env::var("STAR_TRAILS_CREDIT").unwrap_or_default(),
                 ..App::default()
