@@ -1,27 +1,112 @@
+<p align="center">
+  <img src="docs/images/banner.png" alt="Star Trails, an Aether Cosmology Research Group project" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://github.com/AlanSpaceAudits/star-trails/releases/latest"><img src="https://img.shields.io/github/v/release/AlanSpaceAudits/star-trails?label=download&color=38bdf0" alt="Latest release"></a>
+  <a href="https://github.com/AlanSpaceAudits/star-trails/actions/workflows/ci.yml"><img src="https://github.com/AlanSpaceAudits/star-trails/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-6ed2e6" alt="Windows, Linux, macOS">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-ffa546" alt="MIT license"></a>
+</p>
+
 # Star Trails
 
-Star Trails reads star-trail footage and tests one model: every star turns about one fixed pole and keeps its separation from the other stars.
+Star Trails measures star-trail footage and answers one question: **does every star turn about one fixed pole and keep its distance from every other star?**
+
+Drop in footage from a camera fixed to the ground. Star Trails finds the stars, fits the lens and the pole from the motion of the stars alone,
+lays the same pixels out again in a 360 frame and in a declination layout, and measures the tilt of every trail.
+Two simulated skies with a known answer go through the same steps, so every result comes with its own check.
 
 It reads:
 
-- a folder of frames (png, jpg, tif) from a fixed camera,
-- a video file (with `ffmpeg` on the PATH),
-- one finished, stacked trail photo.
+- **fisheye or fulldome video** (a folder of frames or a video file),
+- **360 equirectangular video or photos** (frames twice as wide as high),
+- **one finished, stacked trail photo**.
 
-The camera can be a fulldome or fisheye lens, or a 360 camera that gives equirectangular frames (twice as wide as high).
+It runs on **Windows, Linux and macOS**, as a window or from the terminal.
 
-From the footage you get:
+<p align="center">
+  <img src="docs/images/gui_input_circles.png" alt="Star Trails window: the footage with the fitted circles of fixed declination" width="100%">
+  <br><sub>The window: ESO 4K fulldome footage with the fitted circles of fixed declination (amber).</sub>
+</p>
 
-- the lens of a fisheye camera: the lens model (equidistant, equisolid, stereographic or orthographic), centre and scale (and so the field of view),
-- the rotation axis and the turn per frame,
-- a rotation test over long frame gaps (5, 30 and 90 frames) for the footage and two control skies,
-- the visible pole: its pixel and its angle from the lens axis,
-- for a 360 camera: the latitude (the altitude of the pole),
-- the input with circles of fixed declination drawn on it,
-- a 360 frame (azimuth across, altitude up),
-- a declination layout (hour angle across, declination up), where a star that keeps its declination draws a level line,
-- a slope test of the trails in the declination layout, next to two control skies that go through the same measurement,
-- a JSON file with every number and an HTML report with the images, the numbers and each step.
+## Quick start
+
+1. Download the program for your system from the [latest release](https://github.com/AlanSpaceAudits/star-trails/releases/latest).
+2. Start it. Drop a folder of frames, a video or a photo on the window.
+3. Type the latitude of the camera (south negative) and press **Run**.
+4. Look through the tabs. Press **Export** to save the images, the numbers and an HTML report.
+
+From the terminal:
+
+```
+star-trails analyze my_frames/ --lat -29.26 --out results/
+```
+
+## What you get
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/sample_fisheye_circles.jpg" alt="Fisheye footage with fitted circles"><br><sub><b>The footage with fitted circles.</b> Each amber circle is one fixed declination, 10° apart, worked out from the fit. Every trail follows one.</sub></td>
+<td width="50%"><img src="docs/images/gui_lens_models.png" alt="Lens model comparison"><br><sub><b>The lens, picked by the stars.</b> Four lens models fitted to the same star pairs. The one with the lowest, flattest miss is used.</sub></td>
+</tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/sample_360_circles.jpg" alt="The same pixels in a 360 frame" width="100%">
+  <br><sub><b>The same pixels in a 360 frame</b> (azimuth across, altitude up). The fixed circles bunch toward the pole and spread away from it. That is the flattening of a sphere of directions onto a flat frame.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/sample_declination_circles.jpg" alt="The same pixels laid out by declination" width="100%">
+  <br><sub><b>The same pixels laid out by declination</b> (angle around the pole across, distance from the pole up). A star that keeps its distance from the pole draws a level line.</sub>
+</p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/images/gui_declination_layout.png" alt="Declination layout tab"><br><sub><b>Declination layout tab.</b> The amber lines are fixed declinations every 10°.</sub></td>
+<td width="50%"><img src="docs/images/gui_slope_histograms.png" alt="Slope test tab"><br><sub><b>Slope test.</b> The tilt of the real trails next to a fixed sky and a drifting sky, measured the same way.</sub></td>
+</tr>
+</table>
+
+## Sample result: ESO La Silla, 4K master
+
+231 frames, 4096 × 4096 px, one fixed fisheye camera at La Silla Observatory, Chile (29.26° S). One run, about 30 seconds.
+
+| Measurement | Result |
+|---|---|
+| Star-head pairs fitted | 80,643 |
+| Lens picked by the stars | equisolid (median miss 0.60 px; equidistant 0.86, orthographic 1.10, stereographic 1.45) |
+| Pole from the lens axis | 60.83°. The latitude of La Silla predicts 60.74°. The latitude is not used in the fit. |
+| One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.40 / 2.89 px |
+| Same test, simulated fixed sky | 0.00 / 0.01 / 0.01 px |
+| Same test, simulated drifting sky | 1.51 / 8.71 / 24.5 px (65% of stars found at 90 frames) |
+| Trail slope, real trails (median) | 0.006° of declination per degree turned |
+| Trail slope, simulated fixed sky | 0.000 |
+| Trail slope, simulated drifting sky | 0.246 |
+
+The real trails measure like the fixed sky, 40 times below the drifting sky.
+
+## How it works
+
+Six steps. Each step uses only the footage and the latitude of the camera.
+
+1. **Every pixel is a direction.** A lens rule turns the distance r from the image centre into the angle θ from the lens axis.
+   The four common fisheye rules are equidistant (r = kθ), equisolid (r = 2k sin θ/2), stereographic (r = 2k tan θ/2) and orthographic (r = k sin θ).
+   A 360 frame needs no lens rule: the column is the azimuth and the row is the altitude.
+   No lens data is needed: the centre, the scale and the rule are all measured in step 3.
+2. **Find the stars in each frame.** Each frame minus the frame before it leaves only the newest piece of every trail. The centre of each piece is a star head.
+3. **Fit one rotation for every star.** Each head is matched to the nearest head 5 frames later. One rotation about one fixed axis
+   (the Rodrigues formula) is fitted to all pairs at once, together with the lens centre and scale, once for each lens rule.
+   The rule with the lowest miss wins. The visible end of the axis is the celestial pole.
+4. **Lay the same pixels out again.** For each output pixel, the program finds its direction on the sky and reads the footage pixel that saw it:
+   a 360 frame (azimuth, altitude) and a declination layout (angle around the pole, distance from the pole).
+5. **Measure each trail's tilt.** In the declination layout a trail at fixed declination is level.
+   The structure tensor measures the direction of the streaks at every pixel and gives the slope in degrees of declination per degree turned.
+6. **Check the method on known skies.** A simulated fixed sky and a simulated drifting sky, with the same lens, pole and turning rate,
+   go through steps 3 to 5. The rotation test also repeats step 3 over gaps of 30 and 90 frames, where any drift builds up.
+
+The full formulas and settings are below, in [The method in detail](#the-method-in-detail).
 
 ## Download and run
 
@@ -94,7 +179,7 @@ The command prints the key numbers and writes:
 
 `--kind photo` on a folder uses the last frame as the photo.
 
-## The method
+## The method in detail
 
 ### Camera models
 
@@ -252,6 +337,18 @@ Screenshots of the window, rendered offscreen:
 STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<folder> cargo test --release screenshots -- --ignored
 ```
 
-## Footage
+## Footage credit
 
-Test footage: ESO/B. Tafreshi (twanight.org). (2015). *Circular star trails* [Fulldome video]. European Southern Observatory. CC BY 4.0.
+The sample images and the checks above use ESO footage:
+ESO/B. Tafreshi (twanight.org). (2015). *Circular star trails* [La Silla fulldome video, 4K master]. European Southern Observatory. CC BY 4.0.
+https://www.eso.org/public/videos/bt_lasilla_fd/
+
+## About
+
+<img src="docs/images/acrg_logo.png" width="96" align="left" alt="Aether Cosmology Research Group logo">
+
+Star Trails is a project of the **Aether Cosmology Research Group**.
+The method follows the analysis shown in the group's video *Star Trails in 360*.
+
+Released under the MIT license. See [LICENSE](LICENSE).
+<br clear="left">
