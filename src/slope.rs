@@ -6,9 +6,14 @@ use crate::sky::Sky;
 use serde::Serialize;
 use std::f64::consts::{PI, TAU};
 
-/// Size of the declination layout the slope test runs on.
-pub const SLOPE_W: usize = 1600;
-pub const SLOPE_H: usize = 800;
+/// Size of the declination layout the slope test runs on: 1600 x 800 for frames up to about 3000 px
+/// (blur sigmas 1 and 5 px), 3200 x 1600 for larger frames (sigmas 2 and 10 px).
+pub fn layout_scale(side: usize) -> usize {
+    if side >= 3000 { 2 } else { 1 }
+}
+pub fn layout(m: usize) -> (usize, usize) {
+    (1600 * m, 800 * m)
+}
 pub const NSTAR: usize = 400;
 pub const SEED: u64 = 7;
 /// Drift of the control sky: degrees of declination per degree of hour angle from the meridian, away from the equator.
@@ -30,8 +35,8 @@ impl SlopeStats {
 }
 
 /// Structure tensor of a gray image: (orientation of the streaks in radians, coherence, trace).
-pub fn structure(gray: &GrayF, sigma: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let g = gaussian(gray, 1.0);
+pub fn structure(gray: &GrayF, pre: f64, sigma: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let g = gaussian(gray, pre);
     let (gx, gy) = sobel(&g);
     let prod = |a: &GrayF, b: &GrayF| GrayF { w: a.w, h: a.h, d: a.d.iter().zip(&b.d).map(|(x, y)| x * y).collect() };
     let (jxx, jyy, jxy) = (gaussian(&prod(&gx, &gx), sigma), gaussian(&prod(&gy, &gy), sigma), gaussian(&prod(&gx, &gy), sigma));
@@ -48,22 +53,24 @@ pub fn structure(gray: &GrayF, sigma: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 
 /// Slopes |tan(angle)| x (deg per px vertical) / (deg per px horizontal) where coherence > 0.6 and the trace is above
 /// its 60th percentile; the rows of the top 5 deg are left out.
-pub fn slopes(gray: &GrayF, deg_x: f64, deg_y: f64) -> Vec<f64> {
-    let (ang, coh, tr) = structure(gray, 5.0);
+pub fn slopes(gray: &GrayF, deg_x: f64, deg_y: f64, m: usize) -> Vec<f64> {
+    let (ang, coh, tr) = structure(gray, m as f64, 5.0 * m as f64);
     let t60 = percentile(&tr, 60.0);
     let skip = (5.0 / deg_y) as usize;
     (skip * gray.w..gray.d.len()).filter(|&i| coh[i] > 0.6 && tr[i] > t60).map(|i| ang[i].tan().abs() * deg_y / deg_x).collect()
 }
 
 /// Degrees per pixel of the slope layout: (hour angle across, declination up).
-pub fn layout_deg(sky: &Sky) -> (f64, f64) {
-    (360.0 / SLOPE_W as f64, (sky.dec_top + 90.0) / SLOPE_H as f64)
+pub fn layout_deg(sky: &Sky, m: usize) -> (f64, f64) {
+    let (w, h) = layout(m);
+    (360.0 / w as f64, (sky.dec_top + 90.0) / h as f64)
 }
 
 /// Gray frame laid out by declination at the slope-test size.
-pub fn real_layout(gray: &[u8], w: usize, h: usize, cam: &Cam, sky: &Sky) -> GrayF {
-    let d = remap(gray, w, h, 1, SLOPE_W, SLOPE_H, |x, y| sky.cel_src(cam, x, y, SLOPE_W, SLOPE_H));
-    GrayF::from_u8(SLOPE_W, SLOPE_H, &d)
+pub fn real_layout(gray: &[u8], w: usize, h: usize, cam: &Cam, sky: &Sky, m: usize) -> GrayF {
+    let (lw, lh) = layout(m);
+    let d = remap(gray, w, h, 1, lw, lh, |x, y| sky.cel_src(cam, x, y, lw, lh));
+    GrayF::from_u8(lw, lh, &d)
 }
 
 /// numpy.random.default_rng(seed): SeedSequence and PCG64, with next_double as numpy draws it.
@@ -165,12 +172,11 @@ pub fn tracks(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> Vec<Vec<
         .collect()
 }
 
-/// Width of this crate's anti-aliased line that covers the same pixels as OpenCV's line(..., thickness 2, LINE_AA).
-const LINE_W: f64 = 3.0;
-
-/// Synthetic tracks drawn into the declination layout (OpenCV 2 px anti-aliased lines, value 230).
-pub fn synth_layout(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> GrayF {
-    let (w, h) = (SLOPE_W, SLOPE_H);
+/// Synthetic tracks drawn into the declination layout, value 230. The line width 3 (layout scale 1) or 4 (scale 2)
+/// covers the same pixels as OpenCV's anti-aliased line of thickness 2 or 3.
+pub fn synth_layout(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64, m: usize) -> GrayF {
+    let (w, h) = layout(m);
+    let line_w = 2.0 + m as f64;
     let mut img = vec![0u8; w * h];
     for tr in tracks(cam, sky, om, nfr, drift) {
         let pts: Vec<(f64, f64)> = tr
@@ -184,11 +190,24 @@ pub fn synth_layout(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> Gr
             .collect();
         for p in pts.windows(2) {
             if (p[0].0 - p[1].0).abs() < w as f64 / 2.0 {
-                line(&mut img, w, h, 1, p[0], p[1], &[230], LINE_W);
+                line(&mut img, w, h, 1, p[0], p[1], &[230], line_w);
             }
         }
     }
     GrayF::from_u8(w, h, &img)
+}
+
+/// Heads of the synthetic tracks, frame by frame, in the pixels of `cam`.
+pub fn track_heads(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> Vec<Vec<(f64, f64)>> {
+    let tr = tracks(cam, sky, om, nfr, drift);
+    (0..nfr)
+        .map(|t| {
+            tr.iter()
+                .filter(|s| s[t].2)
+                .filter_map(|s| cam.pix(sky.cel_v(s[t].0, s[t].1.to_radians()), std::f64::consts::PI))
+                .collect()
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -199,6 +218,8 @@ pub struct SlopeTest {
     pub drift_rate: f64,
     pub layout_w: usize,
     pub layout_h: usize,
+    pub sigma_pre: f64,
+    pub sigma_tensor: f64,
     pub deg_per_px_x: f64,
     pub deg_per_px_y: f64,
     pub om_rad_per_frame: f64,
@@ -207,19 +228,22 @@ pub struct SlopeTest {
     pub seed: u64,
 }
 
-pub fn run(real: &GrayF, cam: &Cam, sky: &Sky, om: f64, nfr: usize) -> SlopeTest {
-    let (dx, dy) = layout_deg(sky);
+pub fn run(real: &GrayF, cam: &Cam, sky: &Sky, om: f64, nfr: usize, m: usize) -> SlopeTest {
+    let (dx, dy) = layout_deg(sky, m);
+    let (lw, lh) = layout(m);
     let (r, (f, d)) = rayon::join(
-        || slopes(real, dx, dy),
-        || rayon::join(|| slopes(&synth_layout(cam, sky, om, nfr, 0.0), dx, dy), || slopes(&synth_layout(cam, sky, om, nfr, DRIFT), dx, dy)),
+        || slopes(real, dx, dy, m),
+        || rayon::join(|| slopes(&synth_layout(cam, sky, om, nfr, 0.0, m), dx, dy, m), || slopes(&synth_layout(cam, sky, om, nfr, DRIFT, m), dx, dy, m)),
     );
     SlopeTest {
         real: SlopeStats::of(&r),
         fixed: SlopeStats::of(&f),
         drift: SlopeStats::of(&d),
         drift_rate: DRIFT,
-        layout_w: SLOPE_W,
-        layout_h: SLOPE_H,
+        layout_w: lw,
+        layout_h: lh,
+        sigma_pre: m as f64,
+        sigma_tensor: 5.0 * m as f64,
         deg_per_px_x: dx,
         deg_per_px_y: dy,
         om_rad_per_frame: om,
@@ -246,7 +270,7 @@ mod tests {
     }
 
     fn eso_sky() -> (Cam, Sky) {
-        let cam = Cam::Fisheye(Fisheye { cx: 538.958933833566, cy: 524.2181385013639, k: 343.3106261343704 });
+        let cam = Cam::Fisheye(Fisheye { cx: 538.958933833566, cy: 524.2181385013639, k: 343.3106261343704, model: crate::camera::Lens::Equidistant });
         let sky = Sky::new(&cam, axis(-2.14964655943821, 7.229223428599379), Some(-0.010281490320070029), Some(-29.26), 512.0 / 343.3106261343704);
         (cam, sky)
     }
@@ -255,7 +279,7 @@ mod tests {
     fn slope_of_fixed_and_drifting_sky() {
         let (cam, sky) = eso_sky();
         let om = 0.010281490320070029 / 5.0;
-        let t = run(&GrayF::new(SLOPE_W, SLOPE_H), &cam, &sky, om, 230);
+        let t = run(&GrayF::new(1600, 800), &cam, &sky, om, 230, 1);
         assert!(t.fixed.median < 0.01, "fixed {}", t.fixed.median);
         assert!((t.drift.median - 0.25).abs() < 0.02, "drift {}", t.drift.median);
     }
@@ -264,7 +288,7 @@ mod tests {
     fn slope_on_equirect_sky() {
         let cam = Cam::Equirect(Equirect { w: 2048, h: 1024 });
         let sky = Sky::new(&cam, axis(0.9, 1.0), Some(0.01), None, PI);
-        let t = run(&GrayF::new(SLOPE_W, SLOPE_H), &cam, &sky, 0.002, 230);
+        let t = run(&GrayF::new(1600, 800), &cam, &sky, 0.002, 230, 1);
         assert!(t.fixed.median < 0.01 && (t.drift.median - 0.25).abs() < 0.02, "{} {}", t.fixed.median, t.drift.median);
     }
 }

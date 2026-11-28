@@ -1,7 +1,8 @@
 //! The Star Trails window.
 
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
-use egui_plot::{Bar, BarChart, Legend, Plot};
+use egui_plot::{Bar, BarChart, Legend, Line, Plot, Points};
+use star_trails::camera::Lens;
 use star_trails::imgproc::shrink;
 use star_trails::pipeline::{analyze, Analysis, Kind, Opts};
 use std::path::PathBuf;
@@ -32,13 +33,15 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Input, Pano, Cel, Resid, Slopes, Numbers }
+enum Tab { Input, Pano, Cel, Resid, Lens, Gaps, Slopes, Numbers }
 
-const TABS: [(Tab, &str); 6] = [
+const TABS: [(Tab, &str); 8] = [
     (Tab::Input, "Input + circles"),
     (Tab::Pano, "360 frame"),
     (Tab::Cel, "Declination layout"),
     (Tab::Resid, "Residuals"),
+    (Tab::Lens, "Lens models"),
+    (Tab::Gaps, "Rotation test"),
     (Tab::Slopes, "Slope histograms"),
     (Tab::Numbers, "Numbers"),
 ];
@@ -62,6 +65,8 @@ struct Tex {
 struct App {
     input: String,
     kind: Option<Kind>,
+    lens: Option<Lens>,
+    dec_top: String,
     lat: String,
     size: String,
     step: String,
@@ -86,6 +91,8 @@ impl Default for App {
         App {
             input: String::new(),
             kind: None,
+            lens: None,
+            dec_top: String::new(),
             lat: String::new(),
             size: "3200x1600".into(),
             step: "5".into(),
@@ -152,6 +159,8 @@ impl App {
             step: self.step.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("step: a whole number from 1")?,
             fov: num(&self.fov, "field of view")?,
             center: pair(&self.center, ',', "centre")?,
+            lens: self.lens,
+            dec_top: num(&self.dec_top, "top declination")?,
             credit: self.credit.clone(),
         })
     }
@@ -297,9 +306,22 @@ impl App {
                 .response
                 .labelled_by(r.id);
             ui.end_row();
+            let r = ui.label("Lens");
+            egui::ComboBox::from_id_salt("lens")
+                .selected_text(self.lens.map_or("auto", |l| l.name()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.lens, None, "auto (lowest median miss)");
+                    for l in Lens::ALL {
+                        ui.selectable_value(&mut self.lens, Some(l), l.name());
+                    }
+                })
+                .response
+                .labelled_by(r.id);
+            ui.end_row();
             field(ui, "Latitude (deg)", &mut self.lat, "south negative; blank: lens axis is the zenith");
             field(ui, "Output size", &mut self.size, "W x H");
             field(ui, "Pair step (frames)", &mut self.step, "5");
+            field(ui, "Top declination (deg)", &mut self.dec_top, "blank: top of the covered sky");
             field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
             field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");
             let r = ui.label("Footage credit");
@@ -333,6 +355,41 @@ impl App {
         ui.label(format!("Residual of each pair ({}); values above 40 are in the last bin.", a.resid_unit));
         Plot::new("resid").x_axis_label(format!("residual ({})", a.resid_unit)).y_axis_label("share of pairs").legend(Legend::default()).show(ui, |p| {
             p.bar_chart(BarChart::new("residual", bars).color(BLUE));
+        });
+    }
+
+    fn lens_tab(&self, ui: &mut egui::Ui) {
+        let Some(a) = &self.result else { return };
+        if a.lenses.len() < 2 {
+            ui.label("The lens comparison runs for fisheye footage and fisheye photos with the lens set to auto.");
+            return;
+        }
+        ui.add(egui::Label::new(RichText::new(a.lens_lines().join("\n")).monospace().size(12.5)).wrap_mode(egui::TextWrapMode::Extend));
+        ui.separator();
+        let cols = [BLUE, GOLD, RED, Color32::from_rgb(0x5a, 0xa8, 0x70)];
+        Plot::new("lens").x_axis_label("ring from the centre (1/16 of the image-circle radius)").y_axis_label(format!("median miss ({})", a.miss_unit)).legend(Legend::default()).show(ui, |p| {
+            for (r, c) in a.lenses.iter().zip(cols) {
+                let pts: Vec<[f64; 2]> = r.by_radius.iter().enumerate().filter_map(|(i, v)| v.map(|v| [i as f64 + 1.0, v])).collect();
+                p.line(Line::new(r.model.name(), pts.clone()).color(c).width(2.0));
+                p.points(Points::new(r.model.name(), pts).color(c).radius(3.0));
+            }
+        });
+    }
+
+    fn gap_tab(&self, ui: &mut egui::Ui) {
+        let Some(a) = &self.result else { return };
+        let Some(g) = &a.gaps else {
+            ui.label("The rotation test runs for video input.");
+            return;
+        };
+        ui.add(egui::Label::new(RichText::new(a.gap_lines().join("\n")).monospace().size(12.5)).wrap_mode(egui::TextWrapMode::Extend));
+        ui.separator();
+        Plot::new("gaps").x_axis_label("frame gap").y_axis_label("median miss (px)").legend(Legend::default()).show(ui, |p| {
+            for (name, v, c) in [("footage", &g.real, GOLD), ("fixed sky", &g.fixed, BLUE), ("drift 0.25", &g.drift, RED)] {
+                let pts: Vec<[f64; 2]> = g.gaps.iter().zip(v).filter_map(|(x, r)| r.as_ref().map(|r| [*x as f64, r.median_px])).collect();
+                p.line(Line::new(name, pts.clone()).color(c).width(2.0));
+                p.points(Points::new(name, pts).color(c).radius(4.0));
+            }
         });
     }
 
@@ -405,6 +462,8 @@ impl eframe::App for App {
                     if let Some(x) = if self.circles { &t.cel_c } else { &t.cel } { show_image(ui, x) }
                 }
                 Tab::Resid => self.hist(ui),
+                Tab::Lens => self.lens_tab(ui),
+                Tab::Gaps => self.gap_tab(ui),
                 Tab::Slopes => self.slopes(ui),
                 Tab::Numbers => {
                     let text = self.result.as_ref().map(|a| a.lines().join("\n")).unwrap_or_default();
@@ -448,7 +507,7 @@ mod tests {
             h.step();
         }
         assert!(h.state().result.is_some(), "{}", h.state().log);
-        for (tab, name) in [(Tab::Input, "gui_input_circles.png"), (Tab::Cel, "gui_declination_layout.png"), (Tab::Slopes, "gui_slope_histograms.png")] {
+        for (tab, name) in [(Tab::Input, "gui_input_circles.png"), (Tab::Cel, "gui_declination_layout.png"), (Tab::Slopes, "gui_slope_histograms.png"), (Tab::Lens, "gui_lens_models.png")] {
             h.state_mut().tab = tab;
             h.step();
             h.step();

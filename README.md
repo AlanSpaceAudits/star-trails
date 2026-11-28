@@ -12,8 +12,9 @@ The camera can be a fulldome or fisheye lens, or a 360 camera that gives equirec
 
 From the footage you get:
 
-- the lens of a fisheye camera: centre and scale (and so the field of view),
+- the lens of a fisheye camera: the lens model (equidistant, equisolid, stereographic or orthographic), centre and scale (and so the field of view),
 - the rotation axis and the turn per frame,
+- a rotation test over long frame gaps (5, 30 and 90 frames) for the footage and two control skies,
 - the visible pole: its pixel and its angle from the lens axis,
 - for a 360 camera: the latitude (the altitude of the pole),
 - the input with circles of fixed declination drawn on it,
@@ -59,13 +60,15 @@ Start the program with no arguments, or with `star-trails gui`.
 4. Press Run. The work runs in the background and the bar shows each step.
 5. Press Export to write the images, the JSON and the HTML report to a folder.
 
-The tabs show the input with circles of fixed declination, the 360 frame, the declination layout, the residuals of the fit, the slope histograms and the numbers.
+The tabs show the input with circles of fixed declination, the 360 frame, the declination layout, the residuals of the fit,
+the lens models, the rotation test, the slope histograms and the numbers. The Lens field picks the lens model (auto by default).
 The checkbox on the 360 and declination tabs turns the circles on and off.
 
 ## The command line
 
 ```
 star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
+                          [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                           [--fov DEG] [--center X,Y] [--credit TEXT]
 ```
 
@@ -76,6 +79,8 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--out` | Output folder. Default: `star_trails_out` next to the input. |
 | `--size` | Size of the 360 frame and the declination layout. Default `3200x1600`. |
 | `--step` | Frame gap of the head pairs. Default 5. |
+| `--lens` | Fisheye lens model. Default `auto`: all four models are fitted and the lowest median miss is used. |
+| `--dec-top` | Declination at the top of the layouts. Default: the top of the covered sky, rounded up to 10 deg. |
 | `--fov`, `--center` | Photo mode, fisheye: field across the shorter side of the frame, and the lens centre in pixels. |
 | `--credit` | Footage credit printed in the report. |
 
@@ -95,11 +100,17 @@ The command prints the key numbers and writes:
 
 All directions are unit vectors in the camera frame.
 
-Fisheye, equidistant, centre (cx, cy), k pixels per radian:
+Fisheye, centre (cx, cy), scale k in pixels. The distance r from the centre depends on the angle theta from the lens axis:
+
+| Model | r(theta) | theta(r) |
+|---|---|---|
+| equidistant | k theta | r / k |
+| equisolid | 2k sin(theta/2) | 2 asin(r / 2k) |
+| stereographic | 2k tan(theta/2) | 2 atan(r / 2k) |
+| orthographic | k sin(theta), theta up to 90 deg | asin(r / k) |
 
 ```
-theta = hypot(x - cx, y - cy) / k
-phi   = atan2(y - cy, x - cx)
+r     = hypot(x - cx, y - cy),   phi = atan2(y - cy, x - cx)
 v     = (sin theta cos phi, sin theta sin phi, cos theta)
 ```
 
@@ -107,10 +118,11 @@ v     = (sin theta cos phi, sin theta sin phi, cos theta)
 
 ### Video
 
-1. Heads. Each frame minus the frame before it, negative values set to 0, blurred, thresholded, split into 8-connected blobs. The centre of each blob is a trail head.
-   At 1024 px: 3 x 3 Gaussian blur, threshold 18 of 255, blobs of 3 to 200 px.
-   For a frame s times larger: blur sigma 0.8 s, threshold 18 / sqrt(s), blobs of 3 s to 200 s² px.
-2. Pairs. Heads of difference k matched to the nearest head of difference k + 5, for k = 0, 3, 6, ...; pairs closer than 25 s px are kept.
+1. Heads. Each frame minus the frame before it, negative values set to 0, blurred (3 x 3 Gaussian), thresholded, split into 8-connected blobs. The centre of each blob is a trail head.
+   Frames larger than 1536 px are first averaged in blocks of 2 x 2 (or more) to a grid of at most 2048 px.
+   On a 1024 px grid: threshold 18 of 255, blobs of 3 to 200 px, pairs closer than 25 px.
+   On a 2048 px grid: threshold 14, blobs of 8 to 800 px, pairs closer than 50 px.
+2. Pairs. Heads of difference k matched to the nearest head of difference k + 5, for k = 0, 3, 6, ...
 3. Fit. One rotation about one fixed axis explains every pair:
 
 ```
@@ -122,6 +134,12 @@ v' = v cos a + (s x v) sin a + s (s . v)(1 - cos a)
    Fisheye: 6 parameters (cx, cy, k, u, w, a). 360 frame: 3 parameters (u, w, a).
    Loss: soft-L1 with f_scale 2 px. Starts: u = 30, 50, 70 deg; w every 45 deg; a = +0.01 and -0.01. The start with the lowest cost wins.
    The solver is a port of `scipy.optimize.least_squares` (trust region reflective, exact solver).
+4. Lens model. The equidistant fit runs from the grid of starts. The other three models start from it, with the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2 and -0.2 rad.
+   With `--lens auto` the model with the lowest median miss is used for every later step: the reprojections, the circles, the slope test, the control skies and the zenith.
+   The report lists the median miss of each model and the miss in 16 rings from the centre (1/16 of the image-circle radius each). A model that fits the lens keeps the miss flat out to the edge.
+5. Rotation test. The fitted rotation predicts where each head is after 5, 30 and 90 frames (scaled down for clips shorter than 231 frames).
+   The nearest head within 40 px (on a 2048 px grid) is the match, and the matched pairs are fitted again with one rotation.
+   The two control skies go through the same test.
 
 The visible pole is the end of the axis in front of the camera (above the horizon for a 360 frame).
 The sense of rotation tells which pole it is: the sky turns by a positive angle about the axis that points to the south celestial pole.
@@ -140,6 +158,7 @@ Points with coherence above 0.6 and a trace above its 60th percentile are kept (
 For a trial axis s, a star at direction v moves along s x v. That direction is projected into the image.
 The fit turns s until the predicted directions match the measured ones.
 The fisheye lens comes from `--fov` and `--center`, or from the image circle (taken as 180 deg), or from the frame (180 deg across the shorter side).
+With `--lens auto` each of the four models is tried and the lowest median angle miss is used.
 
 ### Zenith and latitude
 
@@ -163,7 +182,8 @@ Each output pixel takes its value from the input by the inverse mapping and bili
 
 ### Slope test
 
-The last frame is laid out by declination at 1600 x 800 px. The structure tensor gives the trail direction at each pixel.
+The last frame is laid out by declination at 1600 x 800 px (blur sigmas 1 and 5 px), or 3200 x 1600 px for frames of 3000 px and more (sigmas 2 and 10 px).
+The structure tensor gives the trail direction at each pixel.
 Pixels with coherence above 0.6 and a trace above its 60th percentile are kept; the top 5 deg are left out.
 
 ```
@@ -176,7 +196,8 @@ In the fixed sky every star keeps its declination. In the drift sky the declinat
 
 ## Check against the Python reference
 
-The core was checked against a Python and OpenCV reference on the ESO La Silla fulldome preview (230 frames, 1024 x 1024).
+The core was checked against a Python and OpenCV reference on the ESO La Silla fulldome preview (230 frames, 1024 x 1024),
+with `--lens equidistant --lat -29.26 --size 1600x800`.
 
 | Number | Reference | star-trails |
 |---|---|---|
@@ -195,6 +216,25 @@ In 5 of the 32,331 pairs, two heads are at exactly the same distance, and the pr
 That moves the lens centre by 0.2 px. With the reference pairs, the program gives cx 538.959, cy 524.218, k 343.311, the reference values.
 With the reference lens and pole, the real-trail slope is 0.019677 (median) and 0.056183 (p90).
 The control skies use a different anti-aliased line drawing than OpenCV, which moves their medians by 0.0002 (fixed) and 0.001 (drift).
+
+ESO 4K master (231 frames, 4096 x 4096, detected on the 2048 px grid), `--lat -29.26 --dec-top 60`:
+
+| Number | Reference | star-trails |
+|---|---|---|
+| Pairs | 80,662 | 80,643 |
+| Median miss, equisolid | 0.605 px | 0.604 px |
+| Median miss, equidistant | 0.858 px | 0.858 px |
+| Median miss, orthographic | 1.098 px | 1.098 px |
+| Median miss, stereographic | 1.445 px | 1.445 px |
+| Equisolid cx, cy, k | 2059.5, 2031.8, 1422.7 px | 2059.3, 2031.8, 1422.8 px |
+| Pole from the lens axis | 60.82 deg | 60.83 deg |
+| Slope, real trails: median, p90 | 0.0061, 0.0207 | 0.0061, 0.0208 |
+| Slope, fixed sky / drift 0.25: median | 0.0003 / 0.2466 | 0.0003 / 0.2461 |
+| Rotation test, footage, gaps 5 / 30 / 90 | 0.24 / 0.40 / 2.89 px | 0.240 / 0.399 / 2.892 px |
+| Rotation test, drift 0.25, gaps 5 / 30 / 90 | 1.51 / 8.7 / 24.5 px | 1.509 / 8.708 / 24.485 px |
+
+The latitude of La Silla (29.26 deg S) puts the pole 60.74 deg from the zenith; the equisolid fit puts it 60.83 deg from the lens axis.
+The pixel figures of the fit and the rotation test are on the 2048 px detection grid.
 
 ## Tests
 

@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn layouts_are_consistent() {
-        let cam = Cam::Fisheye(Fisheye { cx: 538.96, cy: 524.22, k: 343.31 });
+        let cam = Cam::Fisheye(Fisheye { cx: 538.96, cy: 524.22, k: 343.31, model: crate::camera::Lens::Equidistant });
         let s = axis(-2.14964655943821, 7.229223428599379);
         let sky = Sky::new(&cam, s, Some(-0.0103), Some(-29.26), 512.0 / 343.31);
         assert_eq!(sky.south, Some(true));

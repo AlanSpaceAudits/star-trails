@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
 
+use star_trails::camera::Lens;
 use star_trails::pipeline::{analyze, Kind, Opts};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ Usage:
   star-trails                       open the window
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
+                            [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                             [--fov DEG] [--center X,Y] [--credit TEXT]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
@@ -18,6 +20,8 @@ Usage:
   --out: output folder (default: star_trails_out next to the input).
   --size: size of the 360 frame and the declination layout (default 3200x1600).
   --step: frame gap of the head pairs (default 5).
+  --lens: fisheye lens model (default auto: fit all four, keep the lowest median miss).
+  --dec-top: declination at the top of the layouts (default: top of the covered sky, rounded up to 10 deg).
   --fov, --center: photo mode, fisheye: lens field across the shorter side of the frame, and lens centre.
   --credit: footage credit printed in the report.";
 
@@ -59,6 +63,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                         "fov" => o.fov = Some(num(&v)?),
                         "center" | "centre" => o.center = Some(parse_pair(&v, ',', "--center")?),
                         "credit" => o.credit = v,
+                        "lens" => o.lens = if v.eq_ignore_ascii_case("auto") { None } else { Some(v.parse::<Lens>()?) },
+                        "dec-top" => o.dec_top = Some(num(&v)?),
                         _ => return Err(format!("unknown option --{k}\n\n{USAGE}")),
                     }
                 } else if input.is_none() {

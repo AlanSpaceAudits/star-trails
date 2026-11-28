@@ -1,18 +1,23 @@
-//! Video: trail heads from frame differences, head pairs k frames apart, and the fit of one rotation about one fixed axis.
+//! Video: trail heads from frame differences, head pairs k frames apart, the fit of one rotation about one fixed axis
+//! for each fisheye lens model, and the rotation test over long frame gaps.
 
-use crate::camera::{axis, rotate, Cam, Equirect, Fisheye, V3};
-use crate::imgproc::{components, load_gray, percentile, sep_filter, gauss_kernel, GrayF};
+use crate::camera::{axis, rotate, Cam, Equirect, Fisheye, Lens, V3};
+use crate::imgproc::{components, gauss_kernel, load_gray, percentile, sep_filter, GrayF};
 use crate::lm;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::f64::consts::PI;
 use std::path::PathBuf;
 
-/// Detection settings, given at the 1024 px reference and scaled with the frame size.
+/// Detection settings. Frames larger than 1536 px are box-averaged by a whole factor to a grid of at most 2048 px.
+/// The two reference settings: 1024 px grid: threshold 18, blobs 3..200 px, pairs closer than 25 px;
+/// 2048 px grid: threshold 14, blobs 8..800 px, pairs closer than 50 px.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Detect {
-    /// Resolution scale: frame size over the 1024 px reference.
-    pub scale: f64,
+    /// Box-average factor from the frame to the detection grid.
+    pub factor: usize,
+    /// Side of the detection grid that the settings refer to (shorter side; half the width for a 360 frame).
+    pub side: f64,
     pub threshold: f32,
     pub area_min: usize,
     pub area_max: usize,
@@ -21,34 +26,54 @@ pub struct Detect {
 }
 
 impl Detect {
-    pub fn new(scale: f64, step: usize) -> Detect {
-        Detect {
-            scale,
-            // the blur widens with the frame size, which lowers the peak of a thin trail head
-            threshold: (18.0 / scale.max(1.0).sqrt()) as f32,
-            area_min: (3.0 * scale).round().max(3.0) as usize,
-            area_max: (200.0 * scale * scale).round() as usize,
-            max_dist: 25.0 * scale,
-            step,
+    /// Settings for a detection grid of the given side, frames taken as they are.
+    pub fn new(side: f64, step: usize) -> Detect {
+        if side > 1536.0 {
+            Detect { factor: 1, side, threshold: 14.0, area_min: 8, area_max: 800, max_dist: 50.0 * side / 2048.0, step }
+        } else {
+            Detect { factor: 1, side, threshold: 18.0, area_min: 3, area_max: 200, max_dist: 25.0 * side / 1024.0, step }
         }
+    }
+    /// Settings for frames of w x h.
+    pub fn for_frames(w: usize, h: usize, equirect: bool, step: usize) -> Detect {
+        let side = if equirect { w / 2 } else { w.min(h) };
+        let factor = if side > 1536 { side.div_ceil(2048) } else { 1 };
+        Detect { factor, ..Detect::new((side / factor) as f64, step) }
     }
 }
 
-/// Heads in one difference image: positive difference, blur, threshold, components of the right size.
+/// Heads in one difference image: positive difference, 3 x 3 Gaussian blur, threshold, components of the right size.
 pub fn heads(prev: &[u8], cur: &[u8], w: usize, h: usize, d: &Detect) -> Vec<(f64, f64)> {
     let diff = GrayF { w, h, d: prev.iter().zip(cur).map(|(&p, &c)| (c as f32 - p as f32).clamp(0.0, 255.0)).collect() };
-    let k = if d.scale < 1.5 {
-        gauss_kernel(3, 0.0)
-    } else {
-        let s = 0.8 * d.scale;
-        gauss_kernel(((s * 3.0).ceil() as usize) * 2 + 1, s)
-    };
+    let k = gauss_kernel(3, 0.0);
     let b = sep_filter(&diff, &k, &k);
     let mask: Vec<bool> = b.d.iter().map(|&v| v > d.threshold).collect();
     components(&mask, w, h).into_iter().filter(|c| c.0 >= d.area_min && c.0 <= d.area_max).map(|c| (c.1, c.2)).collect()
 }
 
-/// Heads of every consecutive frame pair. Frames are decoded in parallel batches.
+/// Box average by a whole factor (OpenCV INTER_AREA for whole factors).
+pub fn box_down(g: &[u8], w: usize, h: usize, f: usize) -> (usize, usize, Vec<u8>) {
+    if f <= 1 {
+        return (w, h, g.to_vec());
+    }
+    let (ow, oh) = (w / f, h / f);
+    let n = (f * f) as u32;
+    let mut out = vec![0u8; ow * oh];
+    out.par_chunks_mut(ow).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let mut s = 0u32;
+            for yy in y * f..(y + 1) * f {
+                for xx in x * f..(x + 1) * f {
+                    s += g[yy * w + xx] as u32;
+                }
+            }
+            *o = ((s + n / 2) / n) as u8;
+        }
+    });
+    (ow, oh, out)
+}
+
+/// Heads of every consecutive frame pair, in detection-grid pixels. Frames are decoded in parallel batches.
 pub fn all_heads(frames: &[PathBuf], d: &Detect, progress: &(dyn Fn(f32) + Sync)) -> Result<Vec<Vec<(f64, f64)>>, String> {
     let mut out = vec![];
     let batch = 12;
@@ -56,7 +81,10 @@ pub fn all_heads(frames: &[PathBuf], d: &Detect, progress: &(dyn Fn(f32) + Sync)
     let mut i = 0;
     while i < frames.len() {
         let j = (i + batch).min(frames.len());
-        let g: Vec<(usize, usize, Vec<u8>)> = frames[i..j].par_iter().map(|p| load_gray(p)).collect::<Result<_, _>>()?;
+        let g: Vec<(usize, usize, Vec<u8>)> = frames[i..j]
+            .par_iter()
+            .map(|p| load_gray(p).map(|(w, h, g)| box_down(&g, w, h, d.factor)))
+            .collect::<Result<_, _>>()?;
         let mut all = vec![];
         if let Some(p) = prev.take() {
             all.push(p);
@@ -76,22 +104,17 @@ pub fn all_heads(frames: &[PathBuf], d: &Detect, progress: &(dyn Fn(f32) + Sync)
     Ok(out)
 }
 
-/// Pairs (x0, y0, x1, y1): heads of difference k matched to their nearest head in difference k + step, k = 0, 3, 6, ...
-pub fn pairs(heads: &[Vec<(f64, f64)>], d: &Detect) -> Vec<[f64; 4]> {
-    let mut out = vec![];
-    let mut k = 0;
-    while k + d.step < heads.len() {
-        let (a, b) = (&heads[k], &heads[k + d.step]);
-        k += 3;
-        if a.len() < 5 || b.len() < 5 {
-            continue;
-        }
-        let c = d.max_dist;
-        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
-        for (j, p) in b.iter().enumerate() {
-            grid.entry(((p.0 / c).floor() as i64, (p.1 / c).floor() as i64)).or_default().push(j);
-        }
-        for p in a {
+/// For each query point, the nearest point of `b` closer than `c` (index), by a grid of cell size c.
+pub fn nearest(b: &[(f64, f64)], q: &[(f64, f64)], c: f64) -> Vec<Option<usize>> {
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = Default::default();
+    for (j, p) in b.iter().enumerate() {
+        grid.entry(((p.0 / c).floor() as i64, (p.1 / c).floor() as i64)).or_default().push(j);
+    }
+    q.iter()
+        .map(|p| {
+            if !p.0.is_finite() || !p.1.is_finite() {
+                return None;
+            }
             let (gx, gy) = ((p.0 / c).floor() as i64, (p.1 / c).floor() as i64);
             let mut best: Option<(f64, usize)> = None;
             for dy in -1..=1 {
@@ -104,14 +127,74 @@ pub fn pairs(heads: &[Vec<(f64, f64)>], d: &Detect) -> Vec<[f64; 4]> {
                     }
                 }
             }
-            if let Some((dd, j)) = best {
-                if dd < c {
-                    out.push([p.0, p.1, b[j].0, b[j].1]);
-                }
+            best.filter(|(dd, _)| *dd < c).map(|(_, j)| j)
+        })
+        .collect()
+}
+
+/// Pairs (x0, y0, x1, y1): heads of difference k matched to their nearest head in difference k + step, k = 0, 3, 6, ...
+pub fn pairs(heads: &[Vec<(f64, f64)>], d: &Detect) -> Vec<[f64; 4]> {
+    let mut out = vec![];
+    let mut k = 0;
+    while k + d.step < heads.len() {
+        let (a, b) = (&heads[k], &heads[k + d.step]);
+        k += 3;
+        if a.len() < 5 || b.len() < 5 {
+            continue;
+        }
+        for (p, j) in a.iter().zip(nearest(b, a, d.max_dist)) {
+            if let Some(j) = j {
+                out.push([p.0, p.1, b[j].0, b[j].1]);
             }
         }
     }
     out
+}
+
+/// Camera model being fitted.
+#[derive(Clone, Copy, Debug)]
+pub enum Model {
+    Fisheye(Lens),
+    Equirect(Equirect),
+}
+
+impl Model {
+    /// Camera and rotation (axis, turn) of a parameter vector.
+    pub fn unpack(&self, q: &[f64]) -> (Cam, V3, f64, f64, f64) {
+        match *self {
+            Model::Fisheye(l) => (Cam::Fisheye(Fisheye { cx: q[0], cy: q[1], k: q[2], model: l }), axis(q[3], q[4]), q[3], q[4], q[5]),
+            Model::Equirect(e) => (Cam::Equirect(e), axis(q[0], q[1]), q[0], q[1], q[2]),
+        }
+    }
+}
+
+/// Image point after turning it by `a` about `s`.
+fn turn(cam: &Cam, s: V3, a: f64, x: f64, y: f64) -> (f64, f64) {
+    let v = rotate(cam.ray(x, y), s, a);
+    match cam {
+        Cam::Fisheye(f) => {
+            let p = f.pix(v);
+            (p.0, p.1)
+        }
+        Cam::Equirect(e) => e.pix(v),
+    }
+}
+
+/// Pixel residuals of the rotation model, flattened (dx0, dy0, dx1, dy1, ...); across the wrap for a 360 frame.
+pub fn residuals(q: &[f64], p: &[[f64; 4]], m: Model) -> Vec<f64> {
+    let (cam, s, _, _, a) = m.unpack(q);
+    let wrap = match m {
+        Model::Equirect(e) => e.w as f64,
+        _ => 0.0,
+    };
+    let mut r = Vec::with_capacity(p.len() * 2);
+    for t in p {
+        let (x, y) = turn(&cam, s, a, t[0], t[1]);
+        let dx = x - t[2];
+        r.push(if wrap > 0.0 { (dx + wrap / 2.0).rem_euclid(wrap) - wrap / 2.0 } else { dx });
+        r.push(y - t[3]);
+    }
+    r
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -126,89 +209,152 @@ pub struct TrackFit {
     pub cost: f64,
     pub nfev: usize,
     #[serde(skip)]
+    pub q: Vec<f64>,
+    #[serde(skip)]
     pub resid: Vec<f64>,
     pub median_px: f64,
+    pub p75_px: f64,
     pub p90_px: f64,
 }
 
-/// Pixel residuals of the rotation model, flattened (dx0, dy0, dx1, dy1, ...).
-/// `eq` None: fisheye, q = (cx, cy, k, u, w, a); Some: equirect, q = (u, w, a), dx taken across the wrap.
-pub fn residuals(q: &[f64], p: &[[f64; 4]], eq: Option<Equirect>) -> Vec<f64> {
-    let mut r = Vec::with_capacity(p.len() * 2);
-    match eq {
-        None => {
-            let f = Fisheye { cx: q[0], cy: q[1], k: q[2] };
-            let s = axis(q[3], q[4]);
-            for m in p {
-                let (x, y, _) = f.pix(rotate(f.ray(m[0], m[1]), s, q[5]));
-                r.push(x - m[2]);
-                r.push(y - m[3]);
-            }
-        }
-        Some(e) => {
-            let s = axis(q[0], q[1]);
-            let w = e.w as f64;
-            for m in p {
-                let (x, y) = e.pix(rotate(e.ray(m[0], m[1]), s, q[2]));
-                r.push((x - m[2] + w / 2.0).rem_euclid(w) - w / 2.0);
-                r.push(y - m[3]);
-            }
-        }
-    }
-    r
-}
+const OPTS: lm::Opts = lm::Opts { soft_l1: Some(2.0), jac_scale: false };
 
-/// Six-parameter (fisheye) or three-parameter (equirect) fit with soft_l1 loss, f_scale 2, from a grid of starts.
-pub fn fit(p: &[[f64; 4]], w: usize, h: usize, equirect: bool) -> Result<TrackFit, String> {
+/// soft_l1 fits (f_scale 2 px) from each start; the lowest cost wins.
+pub fn fit_from(p: &[[f64; 4]], m: Model, starts: &[Vec<f64>]) -> Result<TrackFit, String> {
     if p.len() < 20 {
         return Err(format!("only {} head pairs were found; the fit needs at least 20", p.len()));
     }
-    let opts = lm::Opts { soft_l1: Some(2.0), jac_scale: false };
-    let eq = Equirect { w, h };
-    let mut starts = vec![];
-    for u0 in [30.0f64, 50.0, 70.0] {
-        for w0 in (0..8).map(|i| i as f64 * 45.0) {
-            for a0 in [0.01, -0.01] {
-                starts.push(if equirect {
-                    vec![u0.to_radians(), w0.to_radians(), a0]
-                } else {
-                    vec![w as f64 / 2.0, h as f64 / 2.0, (w.min(h) as f64 / 2.0) / (PI / 2.0), u0.to_radians(), w0.to_radians(), a0]
-                });
-            }
-        }
-    }
-    let f = |q: &[f64]| residuals(q, p, equirect.then_some(eq));
-    let best = starts
+    let f = |q: &[f64]| residuals(q, p, m);
+    let (cost, r) = starts
         .par_iter()
         .map(|x0| {
-            let r = lm::solve_opts(f, x0, opts);
-            let c = lm::robust_cost(&r.fun, &opts);
-            (c, r)
+            let r = lm::solve_opts(f, x0, OPTS);
+            (lm::robust_cost(&r.fun, &OPTS), r)
         })
         .filter(|(c, _)| c.is_finite())
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .ok_or("the fit did not converge")?;
-    let (cost, r) = best;
-    let q = r.x.clone();
+    let (cam, s, u, w, a) = m.unpack(&r.x);
     let e: Vec<f64> = r.fun.chunks(2).map(|c| c[0].hypot(c[1])).collect();
-    let (cam, u, wv, a) = if equirect {
-        (Cam::Equirect(eq), q[0], q[1], q[2])
-    } else {
-        (Cam::Fisheye(Fisheye { cx: q[0], cy: q[1], k: q[2] }), q[3], q[4], q[5])
-    };
     Ok(TrackFit {
         cam,
-        s: axis(u, wv),
+        s,
         u,
-        w: wv,
+        w,
         a,
         pairs: p.len(),
         cost,
         nfev: r.nfev,
+        q: r.x.clone(),
         median_px: percentile(&e, 50.0),
+        p75_px: percentile(&e, 75.0),
         p90_px: percentile(&e, 90.0),
         resid: e,
     })
+}
+
+/// The grid of starts: u = 30, 50, 70 deg, w every 45 deg, a = +/-0.01; fisheye lens at the frame centre.
+pub fn fit(p: &[[f64; 4]], w: usize, h: usize, m: Model) -> Result<TrackFit, String> {
+    let mut starts = vec![];
+    for u0 in [30.0f64, 50.0, 70.0] {
+        for w0 in (0..8).map(|i| i as f64 * 45.0) {
+            for a0 in [0.01, -0.01] {
+                starts.push(match m {
+                    Model::Equirect(_) => vec![u0.to_radians(), w0.to_radians(), a0],
+                    Model::Fisheye(l) => vec![w as f64 / 2.0, h as f64 / 2.0, (w.min(h) as f64 / 2.0) / l.fwd(PI / 2.0), u0.to_radians(), w0.to_radians(), a0],
+                });
+            }
+        }
+    }
+    fit_from(p, m, &starts)
+}
+
+/// One fisheye lens model fitted to the pairs.
+#[derive(Clone, Debug, Serialize)]
+pub struct LensFit {
+    pub model: Lens,
+    pub fit: TrackFit,
+    /// Median miss in bins of 1/16 of the image-circle radius from the centre of the equidistant fit (None: 50 pairs or fewer).
+    pub by_radius: Vec<Option<f64>>,
+}
+
+/// Fits the lens models: the equidistant model from the grid of starts, the others from the equidistant fit with
+/// the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2, -0.2 rad. `only`: that model (and the
+/// equidistant one it starts from); None: all four. Returns the fits and the index of the lowest median miss.
+pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>) -> Result<(Vec<LensFit>, usize), String> {
+    let eqd = fit(p, w, h, Model::Fisheye(Lens::Equidistant))?;
+    let half = w.min(h) as f64 / 2.0;
+    let models: Vec<Lens> = match only {
+        None => Lens::ALL.to_vec(),
+        Some(Lens::Equidistant) => vec![Lens::Equidistant],
+        Some(l) => vec![Lens::Equidistant, l],
+    };
+    let Cam::Fisheye(c0) = eqd.cam else { unreachable!() };
+    let r_in: Vec<f64> = p.iter().map(|t| (t[0] - c0.cx).hypot(t[1] - c0.cy)).collect();
+    let mut out = vec![];
+    for l in models {
+        let f = if l == Lens::Equidistant {
+            eqd.clone()
+        } else {
+            let k0 = half / l.fwd(87f64.to_radians());
+            let starts: Vec<Vec<f64>> = [0.0, 0.2, -0.2].iter().map(|du| vec![c0.cx, c0.cy, k0, eqd.u + du, eqd.w, eqd.a]).collect();
+            fit_from(p, Model::Fisheye(l), &starts)?
+        };
+        let bw = half / 16.0;
+        let by_radius = (0..16)
+            .map(|b| {
+                let e: Vec<f64> = f.resid.iter().zip(&r_in).filter(|(_, r)| **r >= b as f64 * bw && **r < (b + 1) as f64 * bw).map(|(e, _)| *e).collect();
+                (e.len() > 50).then(|| percentile(&e, 50.0))
+            })
+            .collect();
+        out.push(LensFit { model: l, fit: f, by_radius });
+    }
+    let best = match only {
+        Some(l) => out.iter().position(|f| f.model == l).unwrap(),
+        None => (0..out.len()).min_by(|&a, &b| out[a].fit.median_px.total_cmp(&out[b].fit.median_px)).unwrap(),
+    };
+    Ok((out, best))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct GapResult {
+    pub gap: usize,
+    pub pairs: usize,
+    /// Share of heads whose predicted position had a head within the radius.
+    pub matched: f64,
+    pub median_px: f64,
+    pub p75_px: f64,
+}
+
+/// Rotation test over a frame gap: each head is turned by the fitted rate x gap, matched to the nearest head of the
+/// frame `gap` later within `radius`, and the matched pairs are fitted again with one rotation.
+pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: usize, radius: f64) -> Option<GapResult> {
+    let (cam, s, ..) = m.unpack(q);
+    let na = q.len() - 1;
+    let a = rate * gap as f64 * q[na].signum();
+    let (mut p, mut tried) = (vec![], 0usize);
+    let mut k = 0;
+    while k + gap < heads.len() {
+        let (h0, h1) = (&heads[k], &heads[k + gap]);
+        k += 3;
+        if h0.len() < 5 || h1.len() < 5 {
+            continue;
+        }
+        tried += h0.len();
+        let pr: Vec<(f64, f64)> = h0.iter().map(|&(x, y)| turn(&cam, s, a, x, y)).collect();
+        for (h, j) in h0.iter().zip(nearest(h1, &pr, radius)) {
+            if let Some(j) = j {
+                p.push([h.0, h.1, h1[j].0, h1[j].1]);
+            }
+        }
+    }
+    if p.len() < 20 {
+        return None;
+    }
+    let mut x0 = q.to_vec();
+    x0[na] = a;
+    let f = fit_from(&p, m, &[x0]).ok()?;
+    Some(GapResult { gap, pairs: p.len(), matched: p.len() as f64 / tried.max(1) as f64, median_px: f.median_px, p75_px: f.p75_px })
 }
 
 #[cfg(test)]
@@ -220,7 +366,7 @@ mod tests {
     #[test]
     fn synthetic_fisheye_video_fits_back() {
         let (w, h) = (512usize, 512usize);
-        let truth = Fisheye { cx: 262.0, cy: 251.0, k: 168.0 };
+        let truth = Fisheye { cx: 262.0, cy: 251.0, k: 168.0, model: crate::camera::Lens::Equidistant };
         let (u, wa) = (0.9f64, 2.2f64);
         let s = axis(u, wa);
         let rate = 0.05;
@@ -258,11 +404,11 @@ mod tests {
             }
             frames.push(acc.clone());
         }
-        let d = Detect::new(1.0, 1);
+        let d = Detect::new(1024.0, 1);
         let hs: Vec<_> = frames.windows(2).map(|f| heads(&f[0], &f[1], w, h, &d)).collect();
         let p = pairs(&hs, &d);
         assert!(p.len() > 300, "pairs {}", p.len());
-        let f = fit(&p, w, h, false).unwrap();
+        let f = fit(&p, w, h, Model::Fisheye(Lens::Equidistant)).unwrap();
         let Cam::Fisheye(l) = f.cam else { panic!() };
         assert!((l.cx - truth.cx).abs() < 2.0 && (l.cy - truth.cy).abs() < 2.0, "{l:?} {} {} {} {} {}", f.u, f.w, f.a, f.median_px, f.pairs);
         assert!((l.k - truth.k).abs() / truth.k < 0.02, "{l:?}");
@@ -310,10 +456,10 @@ mod tests {
             }
             frames.push(acc);
         }
-        let d = Detect::new(1.0, 1);
+        let d = Detect::new(1024.0, 1);
         let hs: Vec<_> = frames.windows(2).map(|f| heads(&f[0], &f[1], w, h, &d)).collect();
         let p = pairs(&hs, &d);
-        let f = fit(&p, w, h, true).unwrap();
+        let f = fit(&p, w, h, Model::Equirect(e)).unwrap();
         let sky = crate::sky::Sky::new(&f.cam, f.s, Some(f.a), None, PI);
         assert_eq!(sky.south, Some(false));
         assert!(crate::camera::angle(sky.pole, ncp).to_degrees() < 0.5, "pole off by {} deg", crate::camera::angle(sky.pole, ncp).to_degrees());

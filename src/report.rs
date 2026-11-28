@@ -110,9 +110,13 @@ loss: soft-L1, f_scale 2 px; starts u = 30, 50, 70 deg, w every 45 deg, a = +/-0
             a.track.as_ref().map_or(0.0, |t| t.p90_px)
         ),
     };
+    let lens_sec = lens_section(a);
+    let gap_sec = gap_section(a);
     let lens = match a.cam {
         Cam::Fisheye(f) => format!(
-            "Lens centre ({:.2}, {:.2}) px, {:.2} px per radian, field {:.1} deg across the frame.",
+            "Lens: {} ({}), centre ({:.2}, {:.2}) px, k {:.2} px, field {:.1} deg across the frame.",
+            f.model.name(),
+            f.model.formula(),
             f.cx,
             f.cy,
             f.k,
@@ -152,7 +156,8 @@ It fits one rotation about one axis to the trails, lays the sky out by declinati
 
 <h2>Residuals</h2>
 {resid}
-
+{lens_sec}
+{gap_sec}
 <h2>The pole and the zenith</h2>
 <p>{lens} The visible pole is the end of the axis in front of the camera. Its pixel is ({px:.2}, {py:.2}), {pa:.3} deg from the lens axis.
 The zenith is {zf}.</p>
@@ -222,5 +227,114 @@ In the fixed sky every star keeps its declination. In the drift sky the declinat
         dn = s.drift.n,
         files = imgs.iter().map(|i| esc(i)).collect::<Vec<_>>().join(", "),
         stem = esc(&a.stem),
+    )
+}
+
+const COLS: [&str; 4] = ["#4f8fd6", "#e0a020", "#d0506a", "#5aa870"];
+
+/// Line chart as inline SVG; missing values break the line.
+pub fn lines_svg(series: &[(String, &str, Vec<Option<f64>>)], xticks: &[String], xlabel: &str, ylabel: &str) -> String {
+    let (w, h, ml, mb, mt) = (720.0, 280.0, 56.0, 40.0, 30.0);
+    let n = series.iter().map(|s| s.2.len()).max().unwrap_or(1).max(2);
+    let top = series.iter().flat_map(|s| s.2.iter().flatten()).cloned().fold(0.0, f64::max).max(1e-9) * 1.1;
+    let (pw, ph) = (w - ml - 12.0, h - mb - mt);
+    let x = |i: usize| ml + pw * (i as f64 + 0.5) / n as f64;
+    let y = |v: f64| mt + ph - v / top * ph;
+    let mut o = format!(r#"<svg viewBox="0 0 {w} {h}" class="hist" role="img">"#);
+    o += &format!(r#"<line x1="{ml}" y1="{}" x2="{}" y2="{}" class="axis"/><line x1="{ml}" y1="{mt}" x2="{ml}" y2="{}" class="axis"/>"#, mt + ph, ml + pw, mt + ph, mt + ph);
+    for t in 0..=4 {
+        let v = top * t as f64 / 4.0;
+        o += &format!(r#"<text x="{}" y="{:.1}" class="tick" text-anchor="end">{}</text>"#, ml - 4.0, y(v) + 4.0, fmt_tick((v * 100.0).round() / 100.0));
+    }
+    for i in 0..n {
+        o += &format!(r#"<text x="{:.1}" y="{}" class="tick" text-anchor="middle">{}</text>"#, x(i), mt + ph + 14.0, xticks.get(i).cloned().unwrap_or_default());
+    }
+    o += &format!(r#"<text x="{}" y="{}" class="tick" text-anchor="middle">{}</text>"#, ml + pw / 2.0, h - 4.0, esc(xlabel));
+    o += &format!(r#"<text x="14" y="{}" class="tick" transform="rotate(-90 14 {})" text-anchor="middle">{}</text>"#, mt + ph / 2.0, mt + ph / 2.0, esc(ylabel));
+    let mut lx = ml + 8.0;
+    for (name, col, v) in series {
+        let mut d = String::new();
+        let mut pen = false;
+        for (i, p) in v.iter().enumerate() {
+            match p {
+                Some(p) => {
+                    d += &format!("{}{:.1},{:.1} ", if pen { "L" } else { "M" }, x(i), y(*p));
+                    pen = true;
+                }
+                None => pen = false,
+            }
+        }
+        o += &format!(r#"<path d="{d}" fill="none" stroke="{col}" stroke-width="2"/>"#);
+        o += &format!(r#"<rect x="{lx:.0}" y="8" width="12" height="12" fill="{col}"/><text x="{:.0}" y="18" class="tick">{}</text>"#, lx + 16.0, esc(name));
+        lx += 34.0 + 7.0 * name.len() as f64;
+    }
+    o + "</svg>"
+}
+
+fn lens_section(a: &Analysis) -> String {
+    if a.lenses.len() < 2 {
+        return String::new();
+    }
+    let ch = a.lens_chosen.unwrap_or(0);
+    let rows: String = a
+        .lenses
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            format!(
+                "<tr><td>{}{}</td><td>{}</td><td>{:.3}</td><td>{:.3}</td><td>{:.1}</td><td>{:.1}</td><td>{:.1}</td><td>{:.1}</td><td>{:.2}</td></tr>",
+                r.model.name(),
+                if i == ch { " (chosen)" } else { "" },
+                r.model.formula(),
+                r.median,
+                r.p75,
+                r.cx,
+                r.cy,
+                r.k,
+                r.fov_deg,
+                r.pole_from_axis_deg
+            )
+        })
+        .collect();
+    let series: Vec<(String, &str, Vec<Option<f64>>)> = a.lenses.iter().zip(COLS).map(|(r, c)| (r.model.name().to_string(), c, r.by_radius.clone())).collect();
+    let chart = lines_svg(&series, &(1..=16).map(|i| i.to_string()).collect::<Vec<_>>(), "ring from the centre (1/16 of the image-circle radius each)", &format!("median miss ({})", a.miss_unit));
+    let how = if a.photo.is_some() {
+        "Each model is fitted to the same streak directions, with the lens scale set by the field of view."
+    } else {
+        "Each model is fitted to the same head pairs. The equidistant fit starts from the grid of starts; the other models start from it with the frame edge at 87 deg from the lens axis."
+    };
+    format!(
+        r#"<h2>Lens model</h2>
+<p>A fisheye lens maps the angle theta from the lens axis to a distance r from the image centre. Four common mappings are compared. {how}
+{} The miss is the distance between the predicted and the measured position ({}).</p>
+<table><tr><th>model</th><th>r(theta)</th><th>median</th><th>p75</th><th>cx</th><th>cy</th><th>k</th><th>field deg</th><th>pole from axis deg</th></tr>{rows}</table>
+<p>The miss against the distance from the centre, in 16 rings. A model that fits the lens keeps the miss flat out to the edge.</p>
+{chart}"#,
+        if a.lens_auto { format!("The model with the lowest median miss is used for every later step: {}.", a.lenses[ch].model.name()) } else { format!("The user chose the {} model; it is used for every later step.", a.lenses[ch].model.name()) },
+        a.miss_unit
+    )
+}
+
+fn gap_section(a: &Analysis) -> String {
+    let Some(g) = &a.gaps else { return String::new() };
+    let cell = |r: &Option<crate::track::GapResult>| r.as_ref().map_or("too few pairs".to_string(), |r| format!("{:.3} px<br><span class=\"muted\">{} pairs, {:.0} % matched</span>", r.median_px, r.pairs, r.matched * 100.0));
+    let head: String = g.gaps.iter().map(|x| format!("<th>gap {x}</th>")).collect();
+    let rows: String = [("footage", &g.real), ("fixed sky", &g.fixed), ("drift 0.25", &g.drift)]
+        .iter()
+        .map(|(n, v)| format!("<tr><td>{n}</td>{}</tr>", v.iter().map(|r| format!("<td>{}</td>", cell(r))).collect::<String>()))
+        .collect();
+    let series: Vec<(String, &str, Vec<Option<f64>>)> = [("footage", &g.real), ("fixed sky", &g.fixed), ("drift 0.25", &g.drift)]
+        .iter()
+        .zip([COLS[1], COLS[0], COLS[2]])
+        .map(|((n, v), c)| (n.to_string(), c, v.iter().map(|r| r.as_ref().map(|r| r.median_px)).collect()))
+        .collect();
+    let chart = lines_svg(&series, &g.gaps.iter().map(|x| x.to_string()).collect::<Vec<_>>(), "frame gap", "median miss (px)");
+    format!(
+        r#"<h2>Rotation test over long gaps</h2>
+<p>The fitted rotation is used to predict where each head is after a longer gap. The nearest head within {:.0} px of the prediction is taken as the match.
+The matched pairs are fitted again with one rotation. If the stars keep their separations, one rotation fits at every gap. The two control skies go through the same test.</p>
+<table><tr><th></th>{head}</tr>{rows}</table>
+{chart}"#,
+        g.radius_px
     )
 }

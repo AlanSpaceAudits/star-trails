@@ -1,12 +1,14 @@
 //! The whole analysis, shared by the window and the command line.
 
-use crate::camera::{angle, Cam};
+use crate::camera::{angle, Cam, Equirect, Fisheye, Lens};
+use serde::Serialize;
 use crate::imgproc::{histogram, load_gray, load_rgb};
 use crate::photo::{self, PhotoFit};
 use crate::sky::{self, Sky};
 use crate::slope::{self, SlopeTest};
-use crate::track::{self, Detect, TrackFit};
+use crate::track::{self, Detect, GapResult, Model, TrackFit};
 use image::RgbImage;
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -51,13 +53,42 @@ pub struct Opts {
     /// Photo, fisheye: lens field across the shorter side of the frame (degrees) and lens centre (pixels).
     pub fov: Option<f64>,
     pub center: Option<(f64, f64)>,
+    /// Fisheye lens model; None: fit all four and keep the lowest median miss.
+    pub lens: Option<Lens>,
+    /// Declination at the top of the layouts; None: the top of the covered sky, rounded up to 10 deg.
+    pub dec_top: Option<f64>,
     pub credit: String,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: 5, fov: None, center: None, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: 5, fov: None, center: None, lens: None, dec_top: None, credit: String::new() }
     }
+}
+
+/// One fisheye lens model in the comparison.
+#[derive(Clone, Debug, Serialize)]
+pub struct LensRow {
+    pub model: Lens,
+    pub median: f64,
+    pub p75: f64,
+    pub p90: f64,
+    pub cx: f64,
+    pub cy: f64,
+    pub k: f64,
+    pub fov_deg: f64,
+    pub pole_from_axis_deg: f64,
+    pub by_radius: Vec<Option<f64>>,
+}
+
+/// Long-gap rotation test for the footage and the two control skies.
+#[derive(Clone, Debug, Serialize)]
+pub struct GapTest {
+    pub gaps: Vec<usize>,
+    pub radius_px: f64,
+    pub real: Vec<Option<GapResult>>,
+    pub fixed: Vec<Option<GapResult>>,
+    pub drift: Vec<Option<GapResult>>,
 }
 
 pub struct Analysis {
@@ -72,6 +103,12 @@ pub struct Analysis {
     pub heads_total: usize,
     pub track: Option<TrackFit>,
     pub photo: Option<PhotoFit>,
+    /// Lens models compared (fisheye), the chosen one, and the unit of the miss (detection-grid px or deg).
+    pub lenses: Vec<LensRow>,
+    pub lens_chosen: Option<usize>,
+    pub lens_auto: bool,
+    pub miss_unit: &'static str,
+    pub gaps: Option<GapTest>,
     pub cam: Cam,
     pub sky: Sky,
     pub pole_px: (f64, f64),
@@ -181,10 +218,22 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         notes.push(format!("Photo mode on a frame sequence: the last frame ({}) is used as the photo.", last.file_name().and_then(|s| s.to_str()).unwrap_or("")));
     }
     let (mut track, mut photo, mut detect, mut heads_total) = (None, None, None, 0);
+    let (mut lenses, mut lens_chosen, mut miss_unit) = (vec![], None, "px");
+    let mut gap_input = None;
+    let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
+        let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
+        LensRow { model: l, median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
+    };
     let (cam, s, turn) = if kind == Kind::Photo {
         progress("photo: fitting the pole to the streak directions", 0.1);
         let eq = is_equirect(w, h);
-        let p = photo::fit(&gray_last, w, h, eq, o.center, o.fov)?;
+        let (fits, best) = photo::fit(&gray_last, w, h, eq, o.center, o.fov, o.lens)?;
+        if !eq {
+            miss_unit = "deg";
+            lenses = fits.iter().filter_map(|p| match p.cam { Cam::Fisheye(c) => Some(fish_row(c.model, &c, p.s, p.median_deg, p.p75_deg, p.p90_deg, p.by_radius.clone())), _ => None }).collect();
+            lens_chosen = Some(best);
+        }
+        let p = fits.into_iter().nth(best).unwrap();
         let r = (p.cam, p.s, None);
         photo = Some(p);
         r
@@ -193,24 +242,49 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         if equirect && !is_equirect(w, h) {
             notes.push(format!("The frames are {w} x {h}; a 360 frame is normally twice as wide as it is high."));
         }
-        let scale = if equirect { (w as f64 / 2.0) / 1024.0 } else { w.min(h) as f64 / 1024.0 };
-        let d = Detect::new(scale, o.step.max(1));
+        let d = Detect::for_frames(w, h, equirect, o.step.max(1));
+        let (dw, dh) = (w / d.factor, h / d.factor);
         let n = frames.len();
-        let hs = track::all_heads(&frames, &d, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.5 * f))?;
+        let hs = track::all_heads(&frames, &d, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
         heads_total = hs.iter().map(|v| v.len()).sum();
         let pr = track::pairs(&hs, &d);
-        progress(&format!("fit: {} head pairs, 48 starts", pr.len()), 0.56);
-        let t = track::fit(&pr, w, h, equirect)?;
-        let r = (t.cam, t.s, Some(t.a));
+        let fd = d.factor as f64;
+        let (t, model) = if equirect {
+            progress(&format!("fit: {} head pairs, 48 starts", pr.len()), 0.5);
+            let m = Model::Equirect(Equirect { w: dw, h: dh });
+            (track::fit(&pr, dw, dh, m)?, m)
+        } else {
+            progress(&format!("fit: {} head pairs, lens models", pr.len()), 0.5);
+            let (fits, best) = track::fit_lenses(&pr, dw, dh, o.lens)?;
+            lenses = fits
+                .iter()
+                .map(|f| {
+                    let Cam::Fisheye(c) = f.fit.cam else { unreachable!() };
+                    let full = Fisheye { cx: c.cx * fd, cy: c.cy * fd, k: c.k * fd, model: c.model };
+                    fish_row(f.model, &full, f.fit.s, f.fit.median_px, f.fit.p75_px, f.fit.p90_px, f.by_radius.clone())
+                })
+                .collect();
+            lens_chosen = Some(best);
+            (fits[best].fit.clone(), Model::Fisheye(fits[best].model))
+        };
+        let full = match t.cam {
+            Cam::Fisheye(c) => Cam::Fisheye(Fisheye { cx: c.cx * fd, cy: c.cy * fd, k: c.k * fd, model: c.model }),
+            Cam::Equirect(_) => Cam::Equirect(Equirect { w, h }),
+        };
+        let r = (full, t.s, Some(t.a));
+        gap_input = Some((hs, model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side));
         detect = Some(d);
         track = Some(t);
         r
     };
     let lim = match cam {
-        Cam::Fisheye(f) => (w.min(h) as f64 / 2.0 / f.k).min(std::f64::consts::PI),
+        Cam::Fisheye(f) => f.theta_at(w.min(h) as f64 / 2.0).min(std::f64::consts::PI),
         Cam::Equirect(_) => std::f64::consts::PI,
     };
-    let sky = Sky::new(&cam, s, turn, o.lat, lim);
+    let mut sky = Sky::new(&cam, s, turn, o.lat, lim);
+    if let Some(t) = o.dec_top {
+        sky.dec_top = t;
+    }
     if kind != Kind::Equirect && o.lat.is_none() && !matches!(cam, Cam::Equirect(_)) {
         notes.push("No latitude given: the lens axis is taken as the zenith for the 360 frame.".into());
     }
@@ -223,6 +297,19 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             ));
         }
     }
+    let gaps = gap_input.map(|(hs, model, q, dcam, rate, side)| {
+        progress("rotation test: long frame gaps", 0.6);
+        let nfr = frames.len();
+        let mut g: Vec<usize> = [5usize, 30, 90].iter().map(|&g| if nfr >= 231 { g } else { ((g as f64 * nfr as f64 / 231.0).round() as usize).max(1) }).collect();
+        g.dedup();
+        g.retain(|&x| x + 3 < nfr);
+        let radius = 40.0 * side / 2048.0;
+        let dsky = Sky::new(&dcam, s, turn, o.lat, lim);
+        let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius)).collect() };
+        let fixed_h = slope::track_heads(&dcam, &dsky, rate, nfr, 0.0);
+        let drift_h = slope::track_heads(&dcam, &dsky, rate, nfr, slope::DRIFT);
+        GapTest { gaps: g.clone(), radius_px: radius, real: run(&hs), fixed: run(&fixed_h), drift: run(&drift_h) }
+    });
     let pole_px = match cam {
         Cam::Fisheye(f) => { let p = f.pix(sky.pole); (p.0, p.1) }
         Cam::Equirect(e) => e.pix(sky.pole),
@@ -248,8 +335,9 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         ),
         None => (30f64.to_radians() / 230.0, 230, "a photo has no turning rate: the control tracks span 30 deg of hour angle in 230 steps".to_string()),
     };
-    let real = slope::real_layout(&gray_last, w, h, &cam, &sky);
-    let st = slope::run(&real, &cam, &sky, om, nfr);
+    let m = slope::layout_scale(if matches!(cam, Cam::Equirect(_)) { w / 2 } else { w.min(h) });
+    let real = slope::real_layout(&gray_last, w, h, &cam, &sky, m);
+    let st = slope::run(&real, &cam, &sky, om, nfr, m);
     let (resid_hist, resid_unit) = match (&track, &photo) {
         (Some(t), _) => (histogram(&t.resid, 40, 0.0, 40.0), "px"),
         (_, Some(p)) => (histogram(&p.resid_deg, 40, 0.0, 40.0), "deg"),
@@ -268,6 +356,11 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         heads_total,
         track,
         photo,
+        lenses,
+        lens_chosen,
+        lens_auto: o.lens.is_none(),
+        miss_unit,
+        gaps,
         cam,
         sky,
         pole_px,
@@ -305,21 +398,31 @@ impl Analysis {
         ];
         if let Some(t) = &self.track {
             l.push(format!("Heads            {} in {} frame differences", self.heads_total, self.frames.saturating_sub(1)));
-            l.push(format!("Pairs            {} (frame k vs k + {}, k step 3)", t.pairs, self.detect.map_or(5, |d| d.step)));
-            l.push(format!("Residual         median {:.3} px, p90 {:.3} px", t.median_px, t.p90_px));
-            if let Cam::Fisheye(f) = t.cam {
-                l.push(format!("Lens             cx {:.2} px, cy {:.2} px, k {:.2} px/rad, field {:.1} deg across the frame", f.cx, f.cy, f.k, self.fov_deg().unwrap_or(0.0)));
+            if let Some(d) = self.detect {
+                l.push(format!("Detection grid   {} px (frames averaged {} x {}), threshold {}, blobs {}..{} px, pairs closer than {:.0} px", d.side, d.factor, d.factor, d.threshold, d.area_min, d.area_max, d.max_dist));
             }
+            l.push(format!("Pairs            {} (frame k vs k + {}, k step 3)", t.pairs, self.detect.map_or(5, |d| d.step)));
+            l.push(format!("Residual         median {:.3} px, p90 {:.3} px (detection grid)", t.median_px, t.p90_px));
             l.push(format!("Axis             u {:.5} rad, w {:.5} rad, turn {:.6} rad per {} frames", t.u, t.w, t.a, self.detect.map_or(5, |d| d.step)));
         }
         if let Some(p) = &self.photo {
             l.push(format!("Streak points    {}", p.points));
             l.push(format!("Direction error  median {:.3} deg, p90 {:.3} deg", p.median_deg, p.p90_deg));
-            l.push(format!("Lens             {}", p.lens_from));
-            if let Cam::Fisheye(f) = p.cam {
-                l.push(format!("Lens values      cx {:.2} px, cy {:.2} px, k {:.2} px/rad", f.cx, f.cy, f.k));
-            }
+            l.push(format!("Lens from        {}", p.lens_from));
         }
+        if let Cam::Fisheye(f) = self.cam {
+            l.push(format!(
+                "Lens             {} ({}), cx {:.2} px, cy {:.2} px, k {:.2} px, field {:.1} deg across the frame",
+                f.model.name(),
+                f.model.formula(),
+                f.cx,
+                f.cy,
+                f.k,
+                self.fov_deg().unwrap_or(0.0)
+            ));
+        }
+        l.extend(self.lens_lines());
+        l.extend(self.gap_lines());
         let which = match self.sky.south {
             Some(true) => "south celestial pole",
             Some(false) => "north celestial pole",
@@ -348,6 +451,58 @@ impl Analysis {
         l
     }
 
+    /// The lens-model table and the miss against radius.
+    pub fn lens_lines(&self) -> Vec<String> {
+        let mut l = vec![];
+        if self.lenses.len() < 2 {
+            return l;
+        }
+        let ch = self.lens_chosen.unwrap_or(0);
+        l.push(format!(
+            "Lens models      median miss ({}); {}",
+            self.miss_unit,
+            if self.lens_auto { format!("lowest median: {}", self.lenses[ch].model.name()) } else { format!("{} chosen by the user", self.lenses[ch].model.name()) }
+        ));
+        for (i, r) in self.lenses.iter().enumerate() {
+            l.push(format!(
+                "  {}{:<14} median {:.3}, p75 {:.3}; cx {:.1}, cy {:.1}, k {:.1}, field {:.1} deg, pole {:.2} deg from the axis",
+                if i == ch { "* " } else { "  " },
+                r.model.name(),
+                r.median,
+                r.p75,
+                r.cx,
+                r.cy,
+                r.k,
+                r.fov_deg,
+                r.pole_from_axis_deg
+            ));
+        }
+        l.push(format!("Miss vs radius   median miss ({}) in 16 rings of 1/16 of the image-circle radius, centre outward", self.miss_unit));
+        for r in &self.lenses {
+            l.push(format!("  {:<16}{}", r.model.name(), r.by_radius.iter().map(|v| v.map_or("    -".into(), |v| format!("{v:5.2}"))).collect::<Vec<_>>().join(" ")));
+        }
+        l
+    }
+
+    /// The long-gap rotation test table.
+    pub fn gap_lines(&self) -> Vec<String> {
+        let Some(g) = &self.gaps else { return vec![] };
+        let mut l = vec![format!("Rotation test    one rotation over long gaps, match radius {:.0} px; median miss px (pairs, share matched)", g.radius_px)];
+        for (name, v) in [("footage", &g.real), ("fixed sky", &g.fixed), ("drift 0.25", &g.drift)] {
+            let cells: Vec<String> = g
+                .gaps
+                .iter()
+                .zip(v)
+                .map(|(gap, r)| match r {
+                    Some(r) => format!("gap {gap}: {:.3} ({}, {:.0} %)", r.median_px, r.pairs, r.matched * 100.0),
+                    None => format!("gap {gap}: too few pairs"),
+                })
+                .collect();
+            l.push(format!("  {name:<14} {}", cells.join("; ")));
+        }
+        l
+    }
+
     /// Every number as JSON.
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
@@ -361,6 +516,8 @@ impl Analysis {
             "heads_total": self.heads_total,
             "track_fit": self.track,
             "photo_fit": self.photo,
+            "lens_models": {"unit": self.miss_unit, "chosen": self.lens_chosen.map(|i| self.lenses[i].model.name()), "auto": self.lens_auto, "rows": self.lenses},
+            "rotation_test": self.gaps,
             "camera": self.cam,
             "fov_deg": self.fov_deg(),
             "sky": self.sky,

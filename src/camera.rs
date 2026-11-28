@@ -47,18 +47,74 @@ pub fn rotate(v: V3, s: V3, a: f64) -> V3 {
     [v[0] * c + sxv[0] * sn + s[0] * k, v[1] * c + sxv[1] * sn + s[1] * k, v[2] * c + sxv[2] * sn + s[2] * k]
 }
 
-/// Equidistant fisheye: centre (cx, cy) in pixels, k pixels per radian from the lens axis (0, 0, 1).
+/// Fisheye lens model: image radius r = k fwd(theta), theta from the lens axis.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Lens {
+    Equidistant,
+    Equisolid,
+    Stereographic,
+    Orthographic,
+}
+
+impl Lens {
+    pub const ALL: [Lens; 4] = [Lens::Equidistant, Lens::Equisolid, Lens::Stereographic, Lens::Orthographic];
+    pub fn name(self) -> &'static str {
+        match self {
+            Lens::Equidistant => "equidistant",
+            Lens::Equisolid => "equisolid",
+            Lens::Stereographic => "stereographic",
+            Lens::Orthographic => "orthographic",
+        }
+    }
+    /// r / k for an angle theta from the lens axis.
+    pub fn fwd(self, th: f64) -> f64 {
+        match self {
+            Lens::Equidistant => th,
+            Lens::Equisolid => 2.0 * (th / 2.0).sin(),
+            Lens::Stereographic => 2.0 * (th / 2.0).tan(),
+            Lens::Orthographic => th.min(PI / 2.0).sin(),
+        }
+    }
+    /// Angle theta from the lens axis for r / k.
+    pub fn inv(self, x: f64) -> f64 {
+        match self {
+            Lens::Equidistant => x,
+            Lens::Equisolid => 2.0 * (x / 2.0).clamp(-1.0, 1.0).asin(),
+            Lens::Stereographic => 2.0 * (x / 2.0).atan(),
+            Lens::Orthographic => x.clamp(-1.0, 1.0).asin(),
+        }
+    }
+    pub fn formula(self) -> &'static str {
+        match self {
+            Lens::Equidistant => "r = k theta",
+            Lens::Equisolid => "r = 2k sin(theta/2)",
+            Lens::Stereographic => "r = 2k tan(theta/2)",
+            Lens::Orthographic => "r = k sin(theta), theta up to 90 deg",
+        }
+    }
+}
+
+impl std::str::FromStr for Lens {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Lens, String> {
+        Lens::ALL.into_iter().find(|l| l.name() == s.to_ascii_lowercase()).ok_or(format!("unknown lens '{s}': use auto, equidistant, equisolid, stereographic or orthographic"))
+    }
+}
+
+/// Fisheye: centre (cx, cy) in pixels, scale k in pixels, lens axis (0, 0, 1).
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Fisheye {
     pub cx: f64,
     pub cy: f64,
     pub k: f64,
+    pub model: Lens,
 }
 
 impl Fisheye {
     pub fn ray(&self, x: f64, y: f64) -> V3 {
         let (dx, dy) = (x - self.cx, y - self.cy);
-        let th = dx.hypot(dy) / self.k;
+        let th = self.model.inv(dx.hypot(dy) / self.k);
         let ph = dy.atan2(dx);
         [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()]
     }
@@ -66,10 +122,15 @@ impl Fisheye {
     pub fn pix(&self, v: V3) -> (f64, f64, f64) {
         let th = v[2].clamp(-1.0, 1.0).acos();
         let ph = v[1].atan2(v[0]);
-        (self.cx + self.k * th * ph.cos(), self.cy + self.k * th * ph.sin(), th)
+        let r = self.k * self.model.fwd(th);
+        (self.cx + r * ph.cos(), self.cy + r * ph.sin(), th)
+    }
+    /// Angle from the lens axis at a distance r (pixels) from the centre.
+    pub fn theta_at(&self, r: f64) -> f64 {
+        self.model.inv(r / self.k)
     }
     pub fn fov_deg(&self, w: usize) -> f64 {
-        (w as f64 / 2.0 / self.k).to_degrees() * 2.0
+        self.theta_at(w as f64 / 2.0).to_degrees() * 2.0
     }
 }
 
@@ -141,10 +202,17 @@ mod tests {
 
     #[test]
     fn camera_round_trips() {
-        let f = Fisheye { cx: 538.9, cy: 524.2, k: 343.3 };
-        for &(x, y) in &[(100.0, 200.0), (540.0, 530.0), (900.0, 30.0), (10.0, 1000.0)] {
-            let (x2, y2, _) = f.pix(f.ray(x, y));
-            assert!((x2 - x).abs() < 1e-9 && (y2 - y).abs() < 1e-9, "{x} {y} -> {x2} {y2}");
+        for model in Lens::ALL {
+            let f = Fisheye { cx: 538.9, cy: 524.2, k: 343.3, model };
+            for &(x, y) in &[(100.0, 200.0), (540.0, 530.0), (900.0, 30.0), (10.0, 1000.0)] {
+                // equisolid reaches r = 2k at 180 deg, orthographic r = k at 90 deg
+                let r = (x - f.cx).hypot(y - f.cy) / f.k;
+                if (model == Lens::Orthographic && r >= 1.0) || (model == Lens::Equisolid && r >= 2.0) {
+                    continue;
+                }
+                let (x2, y2, _) = f.pix(f.ray(x, y));
+                assert!((x2 - x).abs() < 1e-8 && (y2 - y).abs() < 1e-8, "{model:?} {x} {y} -> {x2} {y2}");
+            }
         }
         let e = Equirect { w: 2000, h: 1000 };
         for &(x, y) in &[(0.0, 10.0), (1500.3, 400.7), (1999.0, 990.0), (700.0, 500.0)] {
