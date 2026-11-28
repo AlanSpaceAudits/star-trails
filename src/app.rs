@@ -422,14 +422,15 @@ mod tests {
     use super::*;
 
     /// Offscreen screenshots of three tabs (wgpu, no window):
-    /// STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<dir> cargo test --release screenshots -- --ignored
+    /// STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<dir> [STAR_TRAILS_LAT=deg STAR_TRAILS_PPP=2] cargo test --release screenshots -- --ignored
     #[test]
     #[ignore]
     fn screenshots() {
         let input = std::env::var("STAR_TRAILS_INPUT").expect("set STAR_TRAILS_INPUT");
         let dir = PathBuf::from(std::env::var("STAR_TRAILS_SHOTS").expect("set STAR_TRAILS_SHOTS"));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1500.0, 900.0)).wgpu().build_eframe(|cc| {
+        let ppp: f32 = std::env::var("STAR_TRAILS_PPP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1500.0, 900.0)).with_pixels_per_point(ppp).wgpu().build_eframe(|cc| {
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             App {
                 input,
