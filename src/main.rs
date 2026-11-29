@@ -40,6 +40,9 @@ Usage:
   --mirrored: the footage is mirrored left to right; flip every frame first.
   --sphere-video: also write NAME_sky_sphere.mp4: the trail stack painted on a sphere about the observer, a slow
      look-around from the inside (20 s), then the sphere from the outside (4 s), with the axis and the circles.
+  --lon DEG, --time UTC: with --with-checks --identify, the site longitude (east positive) and the UTC time of the
+     first frame (YYYY-MM-DDTHH:MM:SS; the interval from --interval or the files): with --lat they give the camera tilt
+     and yaw in the horizon frame from the catalog stars. Frame times and a site in the files are used when present.
   --altaz-map: also write NAME_altitude.npy and NAME_azimuth.npy (float32, one value per input pixel, degrees, azimuth
      from north toward east, NaN outside the covered sky) and NAME_altaz.json with the lens and the zenith used.
   --lens-from RESULTS.json: hold the lens (centre, scale, rule and its parameters) of an earlier run of the same camera;
@@ -130,6 +133,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                         "kind" => o.kind = Some(v.parse::<Kind>()?),
                         "lat" => o.lat = Some(num(&v)?),
                         "lens-from" => o.lens_from = Some(PathBuf::from(v)),
+                        "lon" => o.lon = Some(num(&v)?),
+                        "time" => o.time = Some(v),
                         "pole" => {
                             o.pole = match v.to_ascii_lowercase().as_str() {
                                 "south" => Some(true),

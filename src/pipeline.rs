@@ -68,6 +68,10 @@ pub struct Opts {
     pub frames: Option<(usize, usize)>,
     /// Hold the lens centre on the image circle (true) or fit it, started at the circle (false).
     pub center_on_circle: bool,
+    /// Site longitude (deg, east positive) and the UTC time of the first frame, for the horizon-frame attitude of the
+    /// catalog check (with --with-checks only).
+    pub lon: Option<f64>,
+    pub time: Option<String>,
     /// A lens (centre, scale, rule and its parameters) to hold, from the results JSON of an earlier run.
     pub lens_from: Option<PathBuf>,
     /// The pole the user names for a photo (true: south). A photo has no sense of rotation.
@@ -95,7 +99,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, lens_from: None, pole: None, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, lon: None, time: None, lens_from: None, pole: None, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
     }
 }
 
@@ -195,6 +199,8 @@ pub struct Analysis {
     /// "footage_only" or "with_checks".
     pub mode: &'static str,
     pub metadata: Option<crate::metadata::Metadata>,
+    /// Camera tilt and yaw from the catalog check, a time and a site.
+    pub horizon_attitude: Option<crate::starid::HorizonAttitude>,
     pub lens_check: Option<LensDbResult>,
     /// Stars identified against the catalogue: mirrored or not, which pole, and a lens from the star directions.
     pub starid: Option<crate::starid::StarId>,
@@ -230,6 +236,8 @@ impl Opts {
             (self.lens_from_db, "--lens-from-db"),
             (self.interval_from_metadata, "--interval-from-metadata"),
             (self.identify, "--identify"),
+            (self.lon.is_some(), "--lon"),
+            (self.time.is_some(), "--time"),
         ]
         .iter()
         .filter(|a| a.0)
@@ -607,9 +615,38 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     if o.with_checks && o.identify {
         progress("check against catalog stars", 0.95);
         a.starid = identify(&a);
+        a.horizon_attitude = horizon_attitude(&a, o);
     }
     progress("done", 1.0);
     Ok(a)
+}
+
+/// The camera in the horizon frame from the catalog attitude, when a time and a site are known: the site from --lat and
+/// --lon or the files; the time of the reference frame from the frame times of the files, or from --time (first
+/// frame) and the interval.
+pub fn horizon_attitude(a: &Analysis, o: &Opts) -> Option<crate::starid::HorizonAttitude> {
+    let sid = a.starid.as_ref().filter(|s| s.clear)?;
+    let rot = sid.rot?;
+    let m = a.metadata.clone().unwrap_or_default();
+    let (lat, lon, site_from) = match (o.lat, o.lon, &m.lat, &m.lon) {
+        (Some(la), Some(lo), _, _) => (la, lo, "typed (--lat, --lon)".to_string()),
+        (_, _, Some(la), Some(lo)) => (la.0, lo.0, format!("{} / {}", la.1, lo.1)),
+        _ => return None,
+    };
+    let r = sid.ref_frame;
+    let interval = o.interval.or(m.interval_s.as_ref().map(|i| i.0));
+    let (t, time_from) = match (&o.time, m.frame_times.get(r).copied().flatten()) {
+        (Some(ts), _) => {
+            let t0 = crate::metadata::parse_datetime(ts)?;
+            (t0 + interval? * r as f64, format!("--time {ts} for the first frame, {} s between frames", interval?))
+        }
+        (None, Some(t)) if m.times_from.is_some() => (t, format!("frame time from {}", m.times_from.clone().unwrap_or_default())),
+        _ => return None,
+    };
+    let mut h = crate::starid::horizon_attitude(&rot, sid.mirrored, t, lat, lon);
+    h.site_from = site_from;
+    h.time_from = time_from;
+    Some(h)
 }
 
 /// Star identification from the heads and the fit of an analysis.
@@ -1461,6 +1498,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         metadata,
         lens_check,
         starid: None,
+        horizon_attitude: None,
         two_pole: Some(two_pole),
         horizon,
     })

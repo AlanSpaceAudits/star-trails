@@ -644,6 +644,73 @@ pub struct StarId {
     pub axis_dec_deg: Option<f64>,
     pub pole_from_axis_deg: Option<f64>,
     pub seconds: f64,
+    /// Attitude at the reference frame: rows map an equatorial vector (catalogue epoch) to the lens frame.
+    #[serde(skip)]
+    pub rot: Option<[V3; 3]>,
+}
+
+/// Greenwich mean sidereal time (radians) at a UTC instant (seconds since 1970): the IAU 1982 expression of
+/// Aoki et al. (1982), in the form of Meeus (1998, eq. 12.4).
+pub fn gmst(unix_s: f64) -> f64 {
+    let jd = unix_s / 86400.0 + 2440587.5;
+    let d = jd - 2451545.0;
+    let t = d / 36525.0;
+    let g = 280.46061837 + 360.98564736629 * d + 0.000387933 * t * t - t * t * t / 38_710_000.0;
+    g.rem_euclid(360.0).to_radians()
+}
+
+/// The camera in the horizon frame (Kapali et al., 2025, Sec. 3.1, Fig. 6, Sec. 4.2.2): from the catalogue attitude,
+/// the time and the site, where the zenith lies in the lens frame.
+#[derive(Clone, Debug, Serialize)]
+pub struct HorizonAttitude {
+    pub utc_s: f64,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub site_from: String,
+    pub time_from: String,
+    /// Angle of the lens axis from the zenith, and the azimuth it leans toward (from north toward east), deg.
+    pub tilt_deg: f64,
+    pub tilt_az_deg: f64,
+    /// Azimuth of image-up (from north toward east), deg: the yaw.
+    pub yaw_deg: f64,
+    /// Tilt toward the visible pole (deg): the error it puts into the camera-up latitude.
+    pub tilt_toward_pole_deg: f64,
+    /// Zenith in the lens frame.
+    pub zenith: V3,
+}
+
+/// Horizon-frame attitude from the catalogue attitude `rot` (equatorial of the catalogue epoch to lens frame),
+/// `mirrored` as in the catalogue fit, a UTC instant and the site (deg, east positive).
+pub fn horizon_attitude(rot: &[V3; 3], mirrored: bool, utc_s: f64, lat_deg: f64, lon_deg: f64) -> HorizonAttitude {
+    let lst = gmst(utc_s) + lon_deg.to_radians();
+    let phi = lat_deg.to_radians();
+    let z_eq = [phi.cos() * lst.cos(), phi.cos() * lst.sin(), phi.sin()];
+    let z = normalize(mat_v(rot, hyp_vec(z_eq, mirrored)));
+    let ncp = normalize(mat_v(rot, hyp_vec([0.0, 0.0, 1.0], mirrored)));
+    let horiz = |v: V3| -> V3 { normalize([v[0] - dot(v, z) * z[0], v[1] - dot(v, z) * z[1], v[2] - dot(v, z) * z[2]]) };
+    let north = horiz(ncp);
+    let east = cross(north, z);
+    let az = |v: V3| -> f64 {
+        let h = horiz(v);
+        dot(h, east).atan2(dot(h, north)).to_degrees().rem_euclid(360.0)
+    };
+    let axis = [0.0, 0.0, 1.0];
+    let tilt = angle(axis, z).to_degrees();
+    let tilt_az = az(axis);
+    // the visible pole: north above the horizon of a northern site
+    let pole_az = if lat_deg >= 0.0 { 0.0 } else { 180.0 };
+    HorizonAttitude {
+        utc_s,
+        lat_deg,
+        lon_deg,
+        site_from: String::new(),
+        time_from: String::new(),
+        tilt_deg: tilt,
+        tilt_az_deg: tilt_az,
+        yaw_deg: az([0.0, -1.0, 0.0]),
+        tilt_toward_pole_deg: tilt * (tilt_az - pole_az).to_radians().cos(),
+        zenith: z,
+    }
 }
 
 /// Camera attitude (equatorial to camera) and the turn per frame.
@@ -1254,6 +1321,7 @@ pub fn identify(inp: &Input) -> Option<StarId> {
     let mut matched = vec![];
     let mut lens = vec![];
     let (mut axis_ra, mut axis_dec, mut pole_axis) = (None, None, None);
+    let mut best_rot: Option<[V3; 3]> = None;
     if let Some(f) = hb.fit.clone() {
         for (n, &(i, j)) in f.pairs.iter().enumerate() {
             let c = &cat[j];
@@ -1268,6 +1336,7 @@ pub fn identify(inp: &Input) -> Option<StarId> {
         }
         matched.sort_by(|a, b| a.vmag.total_cmp(&b.vmag));
         // the lens axis on the sky: back through the attitude, and un-mirrored
+        best_rot = Some(f.att.rot);
         let (ra, dec) = ra_dec(hyp_vec(mat_tv(&f.att.rot, [0.0, 0.0, 1.0]), mirrored));
         axis_ra = Some(ra.to_degrees());
         axis_dec = Some(dec.to_degrees());
@@ -1347,6 +1416,7 @@ pub fn identify(inp: &Input) -> Option<StarId> {
         lens_best,
         axis_ra_deg: axis_ra,
         axis_dec_deg: axis_dec,
+        rot: best_rot,
         pole_from_axis_deg: pole_axis,
         seconds: t0.elapsed().as_secs_f64(),
     })
@@ -1420,6 +1490,21 @@ pub fn section(a: &crate::pipeline::Analysis, sid: &StarId) -> crate::results::S
             },
         ),
     ]));
+    if let Some(h) = &a.horizon_attitude {
+        let mut rows = vec![
+            ("Camera tilt".into(), vec![d(format!("{:.2}° from the zenith, leaning toward azimuth {:.1}°", h.tilt_deg, h.tilt_az_deg)), t(" (catalog stars, time and site)".into())]),
+            ("Yaw".into(), vec![d(format!("{:.1}°", h.yaw_deg)), t(": azimuth of image-up, from north toward east".into())]),
+            ("Tilt toward the pole".into(), vec![d(format!("{:+.2}°", h.tilt_toward_pole_deg)), t(": the camera-up latitude is off by about this much".into())]),
+            ("Time, site".into(), vec![t(format!("{}; {:.4}°, {:.4}° ({})", h.time_from, h.lat_deg, h.lon_deg, h.site_from))]),
+        ];
+        if let Some(hz) = a.horizon.as_ref().filter(|z| z.good()) {
+            rows.push(("Horizon tilt".into(), vec![m(format!("{:.2}° toward azimuth {:.1}°", hz.tilt_deg, hz.tilt_az_deg)), t(" (from the footage, see Horizon)".into())]));
+        }
+        if a.lat.up_warning.is_some() {
+            rows.push(("Edge of the sky".into(), vec![t("the footage-only warning says the camera may not point straight up".into())]));
+        }
+        blocks.push(Block::Rows(rows));
+    }
     blocks.push(Block::Table(
         vec!["quantity".into(), "footage only".into(), "catalog stars".into(), "difference".into()],
         comparison(a, sid).into_iter().map(|r| vec![t(r[0].clone()), m(r[1].clone()), d(r[2].clone()), t(r[3].clone())]).collect(),
@@ -1465,6 +1550,27 @@ pub fn section(a: &crate::pipeline::Analysis, sid: &StarId) -> crate::results::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizon_attitude_finds_the_tilt() {
+        // GMST at J2000.0 (2000-01-01 12:00 UT) is 280.46061837 deg
+        assert!((gmst(946_728_000.0).to_degrees() - 280.46061837).abs() < 1e-6);
+        let (t, lat, lon) = (1_795_000_000.0, 40.0f64, -3.7f64);
+        let lst = gmst(t) + lon.to_radians();
+        let z = [lat.to_radians().cos() * lst.cos(), lat.to_radians().cos() * lst.sin(), lat.to_radians().sin()];
+        let n0 = [-z[2] * z[0], -z[2] * z[1], 1.0 - z[2] * z[2]];
+        let north = normalize(n0);
+        let east = cross(north, z);
+        // lens axis tipped 3 deg toward the east; image-up toward the north
+        let tip = 3f64.to_radians();
+        let ax = normalize(add(scale(z, tip.cos()), scale(east, tip.sin())));
+        let yv = scale(normalize([north[0] - dot(north, ax) * ax[0], north[1] - dot(north, ax) * ax[1], north[2] - dot(north, ax) * ax[2]]), -1.0);
+        let xv = cross(yv, ax);
+        let rot = [xv, yv, ax];
+        let h = horizon_attitude(&rot, false, t, lat, lon);
+        assert!((h.tilt_deg - 3.0).abs() < 1e-6 && (h.tilt_az_deg - 90.0).abs() < 1e-4, "{h:?}");
+        assert!(h.yaw_deg.min(360.0 - h.yaw_deg) < 1e-4 && h.tilt_toward_pole_deg.abs() < 1e-6, "{h:?}");
+    }
 
     #[test]
     fn precession_moves_polaris_toward_the_pole() {
