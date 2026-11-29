@@ -952,6 +952,23 @@ impl LensFit {
     }
 }
 
+/// Pole of each of `n` windows of the heads (equal numbers of entries), fitted from the window's pairs with `hold`
+/// (the lens held) from `q`: (first entry, end entry, visible pole). Windows with fewer than 300 pairs are left out.
+pub fn window_poles(heads: &[Vec<(f64, f64)>], d: &Detect, m: Model, hold: Hold, q: &[f64], n: usize) -> Vec<(usize, usize, V3)> {
+    let nh = heads.len();
+    (0..n)
+        .filter_map(|k| {
+            let (a, b) = (k * nh / n, ((k + 1) * nh / n).min(nh));
+            let p = pairs(&heads[a..b], d);
+            if p.len() < 300 {
+                return None;
+            }
+            let f = fit_held(&p, m, hold, &[q.to_vec()]).ok()?;
+            Some((a, b, if f.s[2] >= 0.0 { f.s } else { crate::camera::scale(f.s, -1.0) }))
+        })
+        .collect()
+}
+
 /// Bootstrap of the rotation axis: `n` resamples of the pairs (drawn with replacement, fixed seed), each fitted again
 /// from the best fit with the same camera model (lens centre, scale and pole refitted). Returns the axis of each resample.
 pub fn bootstrap_axes(p: &[[f64; 4]], m: Model, hold: Hold, q: &[f64], n: usize, seed: u64) -> Vec<V3> {
@@ -1009,6 +1026,47 @@ pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn window_poles_see_a_move() {
+        // 400 stars turning 0.3 deg per frame; after frame 40 the camera tips by 2 deg
+        let cam = Fisheye { cx: 512.0, cy: 512.0, k: 330.0, model: Lens::Equidistant };
+        let pole = normalize([0.8, 0.0, 0.6]);
+        let tip = 2f64.to_radians();
+        let mut rng = crate::slope::NpRng::new(9);
+        let stars: Vec<V3> = (0..400)
+            .map(|_| {
+                let z = rng.uniform(0.15, 1.0);
+                let ph = rng.uniform(0.0, std::f64::consts::TAU);
+                [(1.0 - z * z).sqrt() * ph.cos(), (1.0 - z * z).sqrt() * ph.sin(), z]
+            })
+            .collect();
+        let a = 0.3f64.to_radians();
+        let heads: Vec<Vec<(f64, f64)>> = (0..120)
+            .map(|t| {
+                stars
+                    .iter()
+                    .map(|&v| {
+                        let v = crate::camera::rotate(v, pole, a * t as f64);
+                        if t >= 60 { crate::camera::rotate(v, [0.0, 1.0, 0.0], tip) } else { v }
+                    })
+                    .filter(|v| v[2] > 0.05)
+                    .map(|v| {
+                        let p = cam.pix(v);
+                        (p.0, p.1)
+                    })
+                    .collect()
+            })
+            .collect();
+        let d = Detect { step: 2, ..Detect::new(1024.0, 2) };
+        let mut q = vec![cam.cx, cam.cy, cam.k];
+        q.extend([pole[2].acos(), pole[1].atan2(pole[0]), 2.0 * a]);
+        let hold = Hold { center: Some((cam.cx, cam.cy)), scale: Some(cam.k), extras: true, turn: None };
+        let w = window_poles(&heads, &d, Model::Fisheye(Lens::Equidistant), hold, &q, 2);
+        assert_eq!(w.len(), 2);
+        let moved = crate::camera::angle(w[0].2, w[1].2).to_degrees();
+        assert!((moved - 2.0).abs() < 0.3, "{moved}");
+    }
 
     #[test]
     fn too_few_pairs_say_why() {

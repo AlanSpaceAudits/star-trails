@@ -255,6 +255,12 @@ pub struct LatChecks {
     pub trims: Vec<(String, f64)>,
     /// Lowest and highest latitude over the lens rules within 10 %, the centre held and fitted, and the trim choices.
     pub method_range: Option<(f64, f64)>,
+    /// Pole pixel of the three thirds of the frames with the lens held: (first entry, last entry, x, y), and the largest
+    /// distance between them (px).
+    pub windows: Vec<(usize, usize, f64, f64)>,
+    pub window_jump_px: Option<f64>,
+    /// Shown when the pole moves between the thirds of the clip by more than the resampling allows.
+    pub move_warning: Option<String>,
     /// Latitude of the free lens fit when a lens is held from a file (--lens-from).
     pub free_lens: Option<f64>,
     /// Pole from one small circle per track (tracks of at least 7.5 deg of turn), median of the centres.
@@ -784,6 +790,47 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                 (false, false) => "lens rule fixed; lens centre, scale and",
             }
         );
+        // a camera that moved during the clip (Kapali et al., 2025, Sec. 3.2 and 5): pole and turn fitted again in three
+        // windows of the used frames with the lens held; the pole pixel should stay within the spread of the resampling
+        if let (Model::Fisheye(lm_), Cam::Fisheye(c)) = (model, t.cam) {
+            let spread = {
+                let px: Vec<(f64, f64)> = boot.iter().map(|v| {
+                    let v = if crate::camera::dot(*v, t.s) >= 0.0 { *v } else { crate::camera::scale(*v, -1.0) };
+                    let p = c.pix(v);
+                    (p.0, p.1)
+                }).collect();
+                let n = px.len().max(1) as f64;
+                let (mx, my) = (px.iter().map(|p| p.0).sum::<f64>() / n, px.iter().map(|p| p.1).sum::<f64>() / n);
+                (px.iter().map(|p| (p.0 - mx).powi(2) + (p.1 - my).powi(2)).sum::<f64>() / n).sqrt()
+            };
+            let nh = sc.heads.len();
+            let hh = track::Hold { center: Some((c.cx, c.cy)), scale: Some(c.k), extras: true, ..hold };
+            let _ = nh;
+            let wins: Vec<(usize, usize, (f64, f64))> = track::window_poles(&sc.heads, &d, Model::Fisheye(lm_), hh, &t.q, 3)
+                .into_iter()
+                .map(|(a, b, v)| {
+                    let pp = c.pix(v);
+                    (a, b, (pp.0 * fd, pp.1 * fd))
+                })
+                .collect();
+            if wins.len() == 3 {
+                let mut jump: f64 = 0.0;
+                for i in 0..3 {
+                    for j in i + 1..3 {
+                        jump = jump.max((wins[i].2 .0 - wins[j].2 .0).hypot(wins[i].2 .1 - wins[j].2 .1));
+                    }
+                }
+                let limit = (3.0 * std::f64::consts::SQRT_2 * spread * 3f64.sqrt() * fd).max(2.0 * fd);
+                lat_checks.windows = wins.iter().map(|w| (w.0, w.1, w.2 .0, w.2 .1)).collect();
+                lat_checks.window_jump_px = Some(jump);
+                if jump > limit {
+                    lat_checks.move_warning = Some(format!(
+                        "The camera may have moved during the clip: with the lens held, the pole of the three thirds of the frames lies up to {jump:.1} px apart, above {limit:.1} px (3 times the spread of the resampled pole for a third of the pairs). Frames: {}.",
+                        wins.iter().map(|w| format!("{}..{} at ({:.0}, {:.0})", w.0, w.1, w.2 .0, w.2 .1)).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+            }
+        }
         // lens database check, and the fit with the lens held to it when asked for
         let m = metadata.clone().unwrap_or_default();
         let cam_q = o.camera.clone().or(m.camera.clone());
@@ -953,6 +1000,9 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         if method_spread > 2.0 {
             let hint = if lat_checks.center_held.is_some() && !o.center_on_circle { " (with --center-from circle the lens centre is held on the image circle)" } else { "" };
             why.push(format!("the lens rules, the centre held or fitted and the trim choices give latitudes {method_spread:.1}° apart, over 2°{hint}"));
+        }
+        if let Some(j) = lat_checks.move_warning.as_ref().and(lat_checks.window_jump_px) {
+            why.push(format!("the pole moves by up to {j:.1} px between the thirds of the clip: the camera moved"));
         }
         if let (Some(e), Some((lo, hi))) = (lat_est.as_ref(), lat_checks.method_range) {
             lat_checks.total_sd = Some(e.sd_deg.hypot((hi - lo) / 2.0));

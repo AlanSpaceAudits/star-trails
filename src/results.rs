@@ -501,6 +501,9 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         if !lc.trims.is_empty() {
             lr.push(("Refit trim".into(), vec![d(lc.trims.iter().map(|t| format!("{} {}", t.0, lat_text(t.1, e.sign_known, 2))).collect::<Vec<_>>().join(", ")), t(" (default: a limit per ring)")]));
         }
+        if let Some(w) = &lc.move_warning {
+            blocks.push(Block::Sentence(vec![d(w.clone())]));
+        }
         if let Some(w) = &lc.up_warning {
             blocks.push(Block::Sentence(vec![d(w.clone())]));
         }
@@ -531,7 +534,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             lr[0].0 = "If the camera pointed straight up".into();
             details.push(Block::Rows(lr));
         } else if let Some(why) = &nm {
-            if why.starts_with("the fit is not good enough") || why.starts_with("the lens rules") || why.starts_with("the resampled pairs") {
+            if why.starts_with("the fit is not good enough") || why.starts_with("the lens rules") || why.starts_with("the resampled pairs") || why.starts_with("the pole moves") {
                 blocks.push(Block::Sentence(vec![d(format!("Latitude: not measurable: {why}."))]));
             } else {
                 blocks.push(Block::Sentence(vec![d("Latitude: not measurable from this framing (the camera does not point straight up).")]));
