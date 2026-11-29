@@ -358,6 +358,110 @@ Limits:
 
 The JSON output holds the edge points, the zenith and every number above under `horizon`.
 
+## Fixed camera and equatorial mount
+
+A camera fixed to the ground and a camera on an equatorial (star-tracking) mount record the same sky.
+The two records differ by one rotation per frame about the celestial pole. Star Trails converts each into the other.
+
+Both conversions turn directions with the Rodrigues formula, for a unit axis s and an angle a:
+
+```
+v' = v cos a + (s × v) sin a + s (s · v)(1 − cos a)
+```
+
+A pixel becomes a direction through the lens rule, the direction is turned, and the turned direction becomes a pixel again through the same lens rule.
+The output is built backwards: for each output pixel the program finds the source pixel and reads it with bilinear sampling.
+
+### Fixed camera to mount (software equatorial mount)
+
+For fixed-camera footage, after the normal fit (lens, pole axis s, turn per frame a), frame i is turned back by −a (i − i_ref) about s.
+The output pixel with direction v reads frame i at the direction R(s, a (i − i_ref)) v, with i_ref the middle used frame.
+The stars hold still and draw points; the ground turns.
+
+- `--software-mount` (window: the "Software mount" tab, button "Turn the frames back") writes `NAME_mount_view.mp4`,
+  `NAME_mount_side_by_side.mp4` (fixed camera on the left, software mount on the right), the stacks `NAME_mount_fixed_stack.png`
+  and `NAME_mount_stack.png`, and `NAME_mount.json`.
+- The stacks are the per-pixel maximum of the frame differences (each frame minus the used frame before it: the newest piece of every trail),
+  on a grid of at most 1024 px, with and without the turn. The results give the share of lit pixels (above 40) and a sharpness
+  (mean squared Laplacian after a blur of 1 px).
+- The turn per frame is also refined: the turn that lights the fewest pixels in the turned-back stack (scan from 0.90 to 1.10 times the fit,
+  then a finer scan and the vertex of a parabola). It is shown next to the fitted turn.
+
+ESO La Silla, 4K master (231 frames, stacks on a 1024 px grid):
+
+| | Result |
+|---|---|
+| Turn per frame from the fit | 0.002716 rad (0.1556°) |
+| Turn per frame with the fewest lit pixels | 0.002717 rad (+0.0 %) |
+| Lit pixels, fixed stack | 25.04 % |
+| Lit pixels, turned back | 0.86 % |
+| Sharpness, fixed / turned back | 68.7 / 12.0 |
+
+### Mount to fixed camera
+
+For footage from a tracking mount the stars hold still and the ground moves. The program measures the camera rotation of every frame
+from the ground and undoes it, so the ground holds still and the stars draw trails. Then it runs the normal analysis on the converted footage.
+
+1. **Tracks.** Shi-Tomasi corners, spread over the frame, are followed from frame to frame with pyramidal Lucas-Kanade (KLT, 3 levels, 15 px window).
+   A track is kept only when it tracks back to within 0.5 px of where it started.
+2. **Cuts.** A jump in the brightness histogram, or most tracks lost at once, is a scene cut. The longest shot without a cut is converted; the results list the shots.
+3. **Ground and sky.** Keyframes are chosen so that the faster tracks move about 4 px between them. Between two keyframes the stars hold still (under 1 px)
+   and the ground moves. `--ground X,Y,W,H` (repeatable) gives the ground by hand instead.
+4. **Rotation per frame.** Each pixel is a direction through the lens. The rotation R between two frames (3 degrees of freedom, about the lens centre)
+   comes from the ground tracks with RANSAC (two-track samples, 1.5 px gate) and Horn's quaternion fit on the inliers.
+   Ground that does not fit (near rocks with parallax, moving lights, bad tracks) is left out and counted.
+   Every frame is fitted against the keyframe before it, and the keyframes are chained, so the ground direction v_ref of the reference frame is seen at R_i v_ref in frame i.
+5. **Lens.** The default rule is rectilinear (`--lens` for another). `--fov` gives the field across the shorter side;
+   without it the field is fitted: the field that makes long-baseline ground pairs fit one rotation best.
+6. **The mount.** A perfect mount turns the camera about one fixed axis, its polar axis, at the sidereal rate: R_i = R(n, ω (i − i_ref)).
+   The program fits n and ω to all frames (the rotation vector of R_i is n ω (i − i_ref)), and reports the axis (the polar alignment of the mount),
+   the rate, the miss of the one-axis model and the spread of the rate between keyframes. A pan, a tilt or a change of rate of a motion-control head
+   shows as a large miss or spread: the results then say "not one rotation about one fixed axis at a steady rate".
+   With `--interval` the rate is compared with 360° × interval / 86,164.1 s; without it the interval that makes the rate sidereal is shown.
+7. **The fixed view.** The output pixel with direction v reads frame i at R_i v. Parts of the view that frame i does not cover stay black.
+   For very slow footage the trail analysis of the fixed view uses every k-th frame, so a star moves at least about 0.5 px between the frames it compares.
+   It keeps the lens rule of the conversion and fits its own centre and scale.
+
+`--from-mount` (window: Kind "tracked (equatorial mount) footage") writes `NAME_fixed_view.mp4`, `NAME_mount_to_fixed_side_by_side.mp4`,
+`NAME_fixed_view_trails.png` (the trails of all converted frames), `NAME_mount_conversion.json`, and the normal outputs of the analysis of the fixed view (`NAME_fixed_view_...`).
+The results also put the mount axis next to the pole of the trails of the fixed view.
+
+Real tracked footage, a Milky Way clip of 443 frames at 460 x 258 px:
+
+| | Result |
+|---|---|
+| Shots | one (no cut found) |
+| Camera motion | tracked (stars still, ground moves) |
+| Field, fitted to the ground motion | 62.6° across the shorter side (rectilinear) |
+| Ground pairs that fit one rotation per frame | 99.1 % |
+| One fixed axis | 0.0974° per frame, 43.0° in all; axis 140.7° from the lens axis (its other end 39.3° from it) |
+| Miss of the one-axis model | rms 0.198° (0.73 px), rate spread 2.7 % between keyframes |
+| At the sidereal rate | 23.3 s between frames |
+
+The fixed view holds the ground still and the stars turn. At this size too few stars are found in the fixed view for the trail fit
+(about 700 star positions), so the trail analysis stops there.
+
+`star-trails shots VIDEO --out DIR` cuts a compilation into shots, says for each shot whether the camera was fixed (ground still, stars move),
+tracked (stars still, ground moves) or panning (stars and ground move together), and converts the tracked shots.
+On a 16 min compilation of Milky Way clips (29,983 frames read at 960 px) it found 81 shots: 11 tracked, 31 panning, 36 fixed, 3 too short or with too few features.
+10 tracked shots were converted (one lost its ground at once); 6 of them fit one fixed axis at a steady rate (one-axis miss 0.25 to 1.06 px),
+4 do not (miss 2.2 to 3.6 px, or a rate that changes between keyframes).
+
+### Synthetic check
+
+`star-trails mount-test OUTDIR` renders star dots and a textured far ground through a lens, with the camera fixed or on a mount that turns at the sidereal rate
+(150 frames, 30 s apart, 0.002188 rad per frame), and runs both conversions:
+
+| Case | A: turn per frame (true 0.002188 rad): fit / fewest lit | A: lit pixels, fixed / turned back | B: polar axis error | B: rate / true | B: one-axis miss | B: pole of the trails of the fixed view |
+|---|---|---|---|---|---|---|
+| Rectilinear 50°, 35° N | 0.002191 / 0.002184 | 1.90 % / 0.03 % | 0.27° (field given), 0.41° (field fitted: 50.84°) | 0.9991 | 0.09 px | 0.30° from the true pole |
+| Rectilinear 50°, 30° S | 0.002194 / 0.002191 | 0.96 % / 0.02 % | 0.17° (field given), 0.14° (field fitted: 50.18°) | 1.0031 | 0.17 px | 0.56° from the true pole |
+| Equisolid 180°, 35° N | 0.002189 / 0.002189 | 8.50 % / 0.14 % | 0.11° | 0.9968 | 0.06 px | 0.15° from the true pole |
+| Equisolid 180°, 30° S | 0.002190 / 0.002190 | 8.26 % / 0.13 % | 0.12° | 0.9964 | 0.05 px | 0.13° from the true pole |
+
+Each case classifies the tracked footage as "tracked (stars still, ground moves)". The fitted axis points to the north celestial pole in every case,
+below the horizon at 30° S, since the ground turns right-handed about it.
+
 ## Download and run
 
 Download the program for your system from the Releases page:
@@ -390,7 +494,7 @@ For a video file the program calls `ffmpeg` to write the frames to a temporary f
 Start the program with no arguments, or with `star-trails gui`.
 
 1. Drop a folder of frames, an image or a video on the window, or press "Folder of frames..." or "File...".
-2. Leave Kind on auto, or choose fisheye, equirect or photo.
+2. Leave Kind on auto, or choose fisheye, equirect or photo. Choose "tracked (equatorial mount) footage" for footage from a tracking mount.
 3. Leave the latitude blank to measure it from the stars (the camera is taken as pointed straight up, so the lens axis is the zenith).
    Type it (south negative) to set the zenith from it and to see both latitudes and their difference.
 4. Press Run. The work runs in the background and the bar shows each step.
@@ -399,7 +503,7 @@ Start the program with no arguments, or with `star-trails gui`.
 The Results tab comes first. It reads from top to bottom: the footage, the stars found, the lens (with a worked example of θ for one pixel),
 the pole and the latitude, the rotation test, the trail slope and a verdict built from the numbers. Technical extras sit under each "Details".
 The other tabs show the input with circles of fixed declination, the 360 frame, the declination layout, the residuals of the fit,
-the lens models, the rotation test and the slope histograms. The Lens field picks the lens model (auto by default).
+the lens models, the rotation test, the slope histograms and the software mount (the frames as filmed next to the converted frames, with playback and the two stacks). The Lens field picks the lens model (auto by default).
 The checkbox above the image tabs turns the circles on and off.
 
 The Input, 360 frame and declination tabs play the footage. The circles stay on top, so each star can be watched moving along its circle.
@@ -451,6 +555,8 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--pole north
 | `--lens-from-db` | Also fit with the lens rule and scale held to the lens data; shown in its own section. |
 | `--interval-from-metadata` | Hold the turn per frame to the frame times in the files. |
 | `--height` | Camera height above a sea or flat-plain horizon, in metres. The horizon dip, 1.76′ × √h, is taken off in the horizon fit. |
+| `--software-mount` | Also turn every frame back about the fitted pole (see Fixed camera and equatorial mount). |
+| `--from-mount` | The footage comes from a tracking mount: convert it to the fixed view first, then analyse it. With `--ground X,Y,W,H` (repeatable) and `--mount-width N` (the width a video is read at, default 1280). |
 | `--video` | Also write playback videos of the three views with the circles (needs `ffmpeg`): `NAME_fisheye_play.mp4`, `NAME_360_play.mp4`, `NAME_declination_play.mp4`. |
 
 The command prints the results page (in colour in a terminal) and writes:

@@ -33,9 +33,9 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Results, Input, Stack, Pano, Cel, Resid, Lens, Gaps, Slopes }
+enum Tab { Results, Input, Stack, Pano, Cel, Resid, Lens, Gaps, Slopes, Mount }
 
-const TABS: [(Tab, &str); 9] = [
+const TABS: [(Tab, &str); 10] = [
     (Tab::Results, "Results"),
     (Tab::Input, "Input + circles"),
     (Tab::Stack, "Star trails, stacked here"),
@@ -45,6 +45,7 @@ const TABS: [(Tab, &str); 9] = [
     (Tab::Lens, "Lens models"),
     (Tab::Gaps, "Rotation test"),
     (Tab::Slopes, "Slope histograms"),
+    (Tab::Mount, "Software mount"),
 ];
 
 enum Msg {
@@ -52,6 +53,7 @@ enum Msg {
     Done(Arc<Analysis>),
     Log(String),
     Err(String),
+    Mount(crate::mount_ui::Source),
 }
 
 #[derive(Default)]
@@ -102,6 +104,10 @@ struct App {
     /// Scroll offset to apply once to the results page.
     results_scroll: Option<f32>,
     play: Option<crate::play_ui::Play>,
+    /// Tracked (equatorial mount) footage: converted to the fixed view before the analysis.
+    from_mount: bool,
+    mount: Option<crate::mount_ui::MountView>,
+    mount_busy: bool,
 }
 
 impl Default for App {
@@ -145,6 +151,9 @@ impl Default for App {
             picker: None,
             results_scroll: None,
             play: None,
+            from_mount: false,
+            mount: None,
+            mount_busy: false,
         }
     }
 }
@@ -243,19 +252,31 @@ impl App {
         self.busy = true;
         self.result = None;
         self.play = None;
+        self.mount = None;
         self.tex = Tex::default();
         self.log += &format!("Run: {}\n", self.input);
         let path = PathBuf::from(self.input.trim());
+        let from_mount = self.from_mount;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let send = |m: Msg| {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
-            let r = analyze(&path, &o, &|m, f| {
+            let prog = |m: &str, f: f32| {
                 let _ = tx.send(Msg::Progress(m.to_string(), f));
                 ctx.request_repaint();
-            });
+            };
+            let r = if from_mount {
+                let mo = star_trails::mount::MountOpts { lens: o.lens.unwrap_or(Lens::Rectilinear), fov: o.fov, interval: o.interval, mirror: o.mirrored, frames: o.frames, ..Default::default() };
+                star_trails::mount::from_mount(&path, &o, &mo, &prog).and_then(|fm| {
+                    send(Msg::Log(fm.fit.lines().join("\n") + "\n" + &fm.compare_lines().join("\n") + "\n"));
+                    send(Msg::Mount(crate::mount_ui::Source::from_mount(&fm)));
+                    fm.analysis
+                })
+            } else {
+                analyze(&path, &o, &prog)
+            };
             match r {
                 Ok(a) => send(Msg::Done(Arc::new(a))),
                 Err(e) => send(Msg::Err(e)),
@@ -267,13 +288,21 @@ impl App {
         let Some(a) = self.result.clone() else { return };
         let Some(tx) = self.tx.clone() else { return };
         let out = self.out.trim().to_string();
+        let mount = self.mount.as_ref().map(|m| m.source.clone());
         std::thread::spawn(move || {
             let dir = if out.is_empty() { rfd::FileDialog::new().pick_folder() } else { Some(PathBuf::from(out)) };
             let Some(dir) = dir else { return };
-            let m = match a.write(&dir) {
+            let mut m: String = match a.write(&dir) {
                 Ok(v) => v.iter().map(|p| format!("saved {}\n", p.display())).collect(),
                 Err(e) => format!("Stopped: {e}\n"),
             };
+            if let Some(src) = mount {
+                let stem = a.stem.trim_end_matches("_fixed_view").to_string();
+                m += &match src.write(&dir, &stem) {
+                    Ok(v) => v.iter().map(|p| format!("saved {}\n", p.display())).collect::<String>(),
+                    Err(e) => format!("Stopped: {e}\n"),
+                };
+            }
             let _ = tx.send(Msg::Log(m));
         });
     }
@@ -285,9 +314,20 @@ impl App {
             match m {
                 Msg::Progress(s, f) => self.progress = Some((s, f)),
                 Msg::Log(s) => self.log += &s,
+                Msg::Mount(src) => {
+                    self.mount = Some(crate::mount_ui::MountView::new(src, ctx));
+                    if self.mount_busy {
+                        self.progress = None;
+                    }
+                    self.mount_busy = false;
+                }
                 Msg::Err(e) => {
                     self.log += &format!("Stopped: {e}\n");
-                    done = true;
+                    done = !self.mount_busy;
+                    if self.mount_busy {
+                        self.progress = None;
+                    }
+                    self.mount_busy = false;
                 }
                 Msg::Done(a) => {
                     self.log += &star_trails::results::text(&a, false, false);
@@ -375,13 +415,20 @@ impl App {
             ui.end_row();
             let r = ui.label("Kind");
             egui::ComboBox::from_id_salt("kind")
-                .selected_text(self.kind.map_or("auto", |k| k.name()))
+                .selected_text(if self.from_mount { "tracked (equatorial mount)" } else { self.kind.map_or("auto", |k| k.name()) })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.kind, None, "auto");
-                    ui.selectable_value(&mut self.kind, Some(Kind::Fisheye), "fisheye (fulldome)");
-                    ui.selectable_value(&mut self.kind, Some(Kind::Equirect), "equirect (360)");
-                    ui.selectable_value(&mut self.kind, Some(Kind::Photo), "photo (one stacked image)");
-                    ui.selectable_value(&mut self.kind, Some(Kind::Panorama), "panorama (stitched)");
+                    let mut fixed = false;
+                    fixed |= ui.selectable_value(&mut self.kind, None, "auto").clicked();
+                    fixed |= ui.selectable_value(&mut self.kind, Some(Kind::Fisheye), "fisheye (fulldome)").clicked();
+                    fixed |= ui.selectable_value(&mut self.kind, Some(Kind::Equirect), "equirect (360)").clicked();
+                    fixed |= ui.selectable_value(&mut self.kind, Some(Kind::Photo), "photo (one stacked image)").clicked();
+                    fixed |= ui.selectable_value(&mut self.kind, Some(Kind::Panorama), "panorama (stitched)").clicked();
+                    if ui.selectable_label(self.from_mount, "tracked (equatorial mount) footage").clicked() {
+                        self.from_mount = true;
+                        self.kind = None;
+                    } else if fixed {
+                        self.from_mount = false;
+                    }
                 })
                 .response
                 .labelled_by(r.id);
@@ -616,6 +663,40 @@ impl App {
         });
     }
 
+    fn mount_tab(&mut self, ui: &mut egui::Ui) {
+        if let Some(m) = &mut self.mount {
+            m.ui(ui);
+            return;
+        }
+        if self.mount_busy {
+            ui.label("Turning the frames back...");
+            return;
+        }
+        ui.label("A fixed camera and an equatorial mount record the same sky, one rotation per frame about the celestial pole apart. \
+                  The software mount turns every frame back about the fitted pole by the fitted turn per frame, so the stars hold still and the ground turns.");
+        let ok = self.result.as_ref().is_some_and(|a| a.track.is_some());
+        if !ok {
+            ui.label("It needs a fitted clip (a folder of frames or a video).");
+            return;
+        }
+        if ui.button(RichText::new("Turn the frames back (software mount)").strong()).clicked() {
+            let (Some(a), Some(tx)) = (self.result.clone(), self.tx.clone()) else { return };
+            self.mount_busy = true;
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let r = star_trails::mount::software_mount(&a, &|m, f| {
+                    let _ = tx.send(Msg::Progress(m.to_string(), f));
+                    ctx.request_repaint();
+                });
+                let _ = tx.send(match r {
+                    Ok(s) => Msg::Mount(crate::mount_ui::Source::Soft(Arc::new(s))),
+                    Err(e) => Msg::Err(e),
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+
     fn slopes(&self, ui: &mut egui::Ui) {
         let Some(a) = &self.result else { return };
         let s = &a.slope;
@@ -693,6 +774,7 @@ impl eframe::App for App {
                 Tab::Gaps => self.gap_tab(ui),
                 Tab::Slopes => self.slopes(ui),
                 Tab::Results => self.results_tab(ui),
+                Tab::Mount => self.mount_tab(ui),
             }
         });
     }
