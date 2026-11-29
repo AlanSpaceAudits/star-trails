@@ -82,13 +82,13 @@ star-trails analyze my_frames/ --lat -29.26 --out results/     # also compare wi
 
 | Measurement | Result |
 |---|---|
-| Star-head pairs fitted | 80,643 (59,924 kept in the refit without mismatched pairs) |
-| Lens picked by the stars | equisolid (median miss 0.27 px; polynomial 0.27 with two more parameters, equidistant 0.58, orthographic 0.93, stereographic 1.23) |
-| Pole from the lens axis | 61.37°. The latitude is not used in the fit. |
-| **Latitude from the stars** (camera pointed straight up) | **28.63° S ± 0.02°** (1 sd, 50 resamples of the pairs). La Silla is at 29.26° S: 0.63° apart, about 70 km. A tilt of the camera moves this by up to the tilt. |
+| Star-head pairs fitted | 47,646 (mutual matches that continue with the same motion; 47,195 kept in the refit) |
+| Lens picked by the stars | equisolid (median miss 0.21 px; polynomial 0.21 with two more parameters, equidistant 0.47, brown 0.66, orthographic 0.68, stereographic 0.98) |
+| Pole from the lens axis | 61.35°. The latitude is not used in the fit. |
+| **Latitude from the stars** (camera pointed straight up) | **28.65° S ± 0.02°** (1 sd, 50 resamples of the pairs). La Silla is at 29.26° S: 0.61° apart, about 68 km. The optional catalog-star check puts the lens axis at 28.60° S, so the difference is the tilt of the camera, not the method. |
 | One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.38 / 1.11 px |
 | Same test, simulated fixed sky | 0.00 / 0.00 / 0.00 px |
-| Same test, simulated drifting sky | 1.62 / 9.27 / 23.1 px (58% of stars found at 90 frames) |
+| Same test, simulated drifting sky | 1.62 / 9.27 / 22.8 px (58% of stars found at 90 frames) |
 | Trail slope, real trails (median) | 0.005° of declination per degree turned |
 | Trail slope, simulated fixed sky | 0.000 |
 | Trail slope, simulated drifting sky | 0.246 |
