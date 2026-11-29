@@ -82,18 +82,18 @@ star-trails analyze my_frames/ --lat -29.26 --out results/     # also compare wi
 
 | Measurement | Result |
 |---|---|
-| Star-head pairs fitted | 80,643 |
-| Lens picked by the stars | equisolid (median miss 0.60 px; equidistant 0.86, orthographic 1.10, stereographic 1.45) |
-| Pole from the lens axis | 60.83°. The latitude is not used in the fit. |
-| **Latitude from the stars** (camera pointed straight up) | **29.17° S ± 0.09°** (1 sd, 50 resamples of the pairs). La Silla is at 29.26° S: 0.09° apart, about 10 km. |
-| One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.40 / 2.89 px |
-| Same test, simulated fixed sky | 0.00 / 0.01 / 0.01 px |
-| Same test, simulated drifting sky | 1.51 / 8.71 / 24.5 px (65% of stars found at 90 frames) |
-| Trail slope, real trails (median) | 0.006° of declination per degree turned |
+| Star-head pairs fitted | 80,643 (59,924 kept in the refit without mismatched pairs) |
+| Lens picked by the stars | equisolid (median miss 0.27 px; polynomial 0.27 with two more parameters, equidistant 0.58, orthographic 0.93, stereographic 1.23) |
+| Pole from the lens axis | 61.37°. The latitude is not used in the fit. |
+| **Latitude from the stars** (camera pointed straight up) | **28.63° S ± 0.02°** (1 sd, 50 resamples of the pairs). La Silla is at 29.26° S: 0.63° apart, about 70 km. A tilt of the camera moves this by up to the tilt. |
+| One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.38 / 1.11 px |
+| Same test, simulated fixed sky | 0.00 / 0.00 / 0.00 px |
+| Same test, simulated drifting sky | 1.62 / 9.27 / 23.1 px (58% of stars found at 90 frames) |
+| Trail slope, real trails (median) | 0.005° of declination per degree turned |
 | Trail slope, simulated fixed sky | 0.000 |
 | Trail slope, simulated drifting sky | 0.246 |
 
-The real trails measure like the fixed sky, 40 times below the drifting sky.
+The real trails measure like the fixed sky, 45 times below the drifting sky.
 
 ## How it works
 
@@ -137,12 +137,25 @@ When the time between frames is known, `--interval SECONDS` holds the turn per f
 
 A video is unpacked to the system temporary folder. On some Linux systems that folder is in memory; for a long clip set `TMPDIR` to a folder on disk.
 
+### No verdict and no latitude from a poor fit
+
+A result that misleads is worse than none. The results say "No verdict: the fit is not good enough (reason)", and give no latitude, when:
+
+- the fit misses by a median of more than 2 px (3 px on a 2048 px detection grid),
+- fewer than 500 star pairs are left,
+- the lens rules within 10 % of the best miss give poles more than 10° apart,
+- the pole lies at the frame edge and no image circle was found.
+
+There is also no fixed-or-drifting verdict when the slope of the real trails could not be measured,
+or when a control sky does not behave as a control (its slope is not near 0, too few of its stars remain, or its rotation test misses).
+
 ### When the latitude can be measured
 
 Latitude = 90° − (angle of the pole from the lens axis) needs a camera that points straight up.
 The results say "Latitude: not measurable from this framing (the camera does not point straight up)" and give the reason when:
 
 - the lens rule is rectilinear or Brown (a normal lens cannot reach the horizon), or the field across the frame is under 120°,
+- the lens rule is stereographic: it maps every circle on the sky to a circle in the image, so the motion of the stars fits many pole angles and scales equally well,
 - the pole lies at the edge of the frame,
 - the lens rules, or the fits with the centre held and fitted, give latitudes more than 3° apart.
 
@@ -164,6 +177,50 @@ The ± of the latitude covers only the resampling of the star pairs. Two more ch
 
 When either range is wider than 1° (and not over 3°), the results say in amber: "The footage does not pin the lens down; the latitude range is A to B."
 All latitudes assume the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees.
+
+## Footage only, and optional checks
+
+By default every result comes from the footage alone: the pixels, and nothing else.
+The window has the switch "Footage only (no outside sources)", on by default; the command line has `--footage-only` (the default) and `--with-checks`.
+The results page says at the top "Derived from the footage alone" or "Footage result plus independent checks".
+Values you type (`--lat`, `--interval`, `--mirrored`, `--mask`, `--frames`, `--lens`) are allowed in both modes and are shown as given by you.
+
+Three independent routes to the same quantities:
+
+1. **The footage alone** (default, the headline result): lens, pole, latitude, rotation and slope tests from the star motion.
+2. **The lens database** (`--with-checks`, then `--camera`, `--lens-name`, `--focal` or what the files say, and `--lensfun DIR`):
+   the projection and field the lens data expect, next to what the stars picked. `--lens-from-db` also fits with the lens held to the database
+   and shows that latitude in its own section; the footage result stays as it is.
+3. **Catalog stars** (`--identify`, from the star identification work on the `star-id` branch).
+
+The optional routes are cross-checks and calibration aids. They are never mixed into the footage result unless you ask for it.
+
+### What the files say
+
+With `--with-checks` the program also reads what the input carries and shows it in its own section, "What the files say":
+
+- photos: EXIF date and time with its offset, GPS latitude, longitude and altitude, camera, lens, focal length, exposure, ISO and orientation (a mirrored orientation gives a warning),
+- video: the format and stream tags from `ffprobe` (creation time, QuickTime location, encoder, frame rate),
+- FITS frames (`.fits`, `.fit`): DATE-OBS, EXPTIME, SITELAT and SITELONG (or OBSLAT, OBSLONG, LAT-OBS), INSTRUME, XPIXSZ, FOCALLEN, XBINNING,
+- dates and times in the file names (for example `image-20261127-231500.jpg`),
+- `--ocr`: the burned-in caption, read with the `tesseract` command when it is installed, from the regions where the fixed-spot filter found changing text.
+  The raw text is shown next to anything parsed from it; dates, times and "Lat ... Long ..." are parsed only when they are clear.
+
+A latitude found there is shown next to the latitude from the stars, with the difference in degrees and km. Frame times give the time between frames
+and the turn per frame it implies (360° × interval / 86,164.1 s), next to the fitted turn. `--interval-from-metadata` holds the turn to it, like `--interval`.
+FITS frames can also be the input; they are read directly (8, 16 and 32-bit integer and float images).
+
+### Lens data
+
+- **lensfun** (https://github.com/lensfun/lensfun): give the folder of its XML files with `--lensfun DIR` (the `data/db` folder of the lensfun source,
+  or the folder a lensfun package installs). The lensfun data are licensed CC BY-SA 3.0 and are not bundled.
+- **All-sky cameras and lenses**: `data/allsky_lenses.csv` ships with the program. It lists sensors (pixel size, pixel count) and lenses
+  (focal length, projection, field) of common all-sky cameras, each with the source page it comes from; a blank field means no source gave it.
+  `--allsky-table CSV` adds your own table with the same columns:
+  `make,model,kind,pixel_um,sensor_w_px,sensor_h_px,focal_mm,projection,fov_deg,image_circle_mm,source_url,notes`.
+
+The expected scale is k = focal length / pixel size (the pixel size is scaled when the frame is smaller than the sensor),
+and the expected field follows from the lens rule.
 
 ## Download and run
 
@@ -225,7 +282,9 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
 star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                           [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS]
-                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
+                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
+                          [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
+                           [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata]]
 ```
 
 | Option | Meaning |
@@ -245,6 +304,13 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--frames` | Use only frames A to B, counted from 1. |
 | `--center-from` | Fisheye lens centre: `fit` (default; fitted from the stars, started at the image circle) or `circle` (held on the image circle). |
 | `--interval` | Seconds between frames. Holds the turn per frame at 360° × interval / 86,164.1 s. |
+| `--footage-only` | The default: nothing but the pixels is used. |
+| `--with-checks` | Also read what the files say and allow the checks below; each is shown in its own section. |
+| `--ocr` | Read the burned-in caption with `tesseract`. |
+| `--lensfun`, `--allsky-table` | Lens data: a lensfun XML folder; an extra all-sky table. |
+| `--camera`, `--lens-name`, `--focal` | Camera, lens and focal length for the lens data (default: what the files say). |
+| `--lens-from-db` | Also fit with the lens rule and scale held to the lens data; shown in its own section. |
+| `--interval-from-metadata` | Hold the turn per frame to the frame times in the files. |
 | `--video` | Also write playback videos of the three views with the circles (needs `ffmpeg`): `NAME_fisheye_play.mp4`, `NAME_360_play.mp4`, `NAME_declination_play.mp4`. |
 
 The command prints the results page (in colour in a terminal) and writes:
@@ -299,7 +365,8 @@ v     = (sin theta cos phi, sin theta sin phi, cos theta)
    above 20 in the high-pass image, in a disk of 0.35 of the frame around its centre), then a sky background (the median of that disk)
    more than 6 median deviations (at least 20 gray levels) above the darkest tenth of the frames left.
    Footage builds up its own trails when under 15 % of the changes of the star pixels between frames are a star leaving a pixel.
-   Image circle (fisheye): the strongest bright-to-dark step on 720 rays out from the centre of the median of up to 31 used frames,
+   Image circle (fisheye): the strongest bright-to-dark step on 720 rays out from the centre of the median of the 15 brightest frames
+   (twilight or day frames, where the lens edge stands out) when the clip has frames 20 gray levels above its median, else of up to 31 used frames,
    fitted with a circle and trimmed four times; it counts when the edge points fit within 5 % of the radius.
    Heads beyond 0.95 of its radius are left out, the fit starts at its centre with its edge at 90° from the lens axis,
    and with `--center-from circle` the centre is held on it.
@@ -318,6 +385,9 @@ v' = v cos a + (s x v) sin a + s (s . v)(1 - cos a)
    Fisheye: 6 parameters (cx, cy, k, u, w, a). 360 frame: 3 parameters (u, w, a).
    Loss: soft-L1 with f_scale 2 px. Starts: u = 30, 50, 70 deg; w every 45 deg; a = +0.01 and -0.01. The start with the lowest cost wins.
    The solver is a port of `scipy.optimize.least_squares` (trust region reflective, exact solver).
+   Mismatched pairs (a head paired with the wrong star) still pull a soft-L1 fit: they lower the fitted turn and move the pole away from the equator.
+   So the fit is then made again twice, each time on the pairs that miss by less than 3 × the median miss (at least 1.5 px).
+   On synthetic star pairs with 10 % mismatches this takes the latitude error from up to +0.48° to within ±0.12°; without mismatches the error was already near 0.
 4. Lens model. The equidistant fit runs from the grid of starts. The other three models start from it, with the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2 and -0.2 rad.
    With `--lens auto` the model with the lowest median miss is used for every later step: the reprojections, the circles, the slope test, the control skies and the zenith.
    The report lists the median miss of each model and the miss in 16 rings from the centre (1/16 of the image-circle radius each). A model that fits the lens keeps the miss flat out to the edge.
@@ -392,6 +462,9 @@ In the fixed sky every star keeps its declination. In the drift sky the declinat
 
 ## Check against the Python reference
 
+The tables below are from v0.2.2 and earlier, before the refit without mismatched pairs (v0.2.3); they show that the port gives the reference
+numbers for the same method. From v0.2.3 the fit is made again without mismatched pairs, so the lens, pole and latitude numbers differ.
+
 The core was checked against a Python and OpenCV reference on the ESO La Silla fulldome preview (230 frames, 1024 x 1024),
 with `--lens equidistant --lat -29.26 --size 1600x800`.
 
@@ -413,7 +486,7 @@ That moves the lens centre by 0.2 px. With the reference pairs, the program give
 With the reference lens and pole, the real-trail slope is 0.019677 (median) and 0.056183 (p90).
 The control skies use a different anti-aliased line drawing than OpenCV, which moves their medians by 0.0002 (fixed) and 0.001 (drift).
 
-ESO 4K master (231 frames, 4096 x 4096, detected on the 2048 px grid), `--lat -29.26 --dec-top 60`.
+ESO 4K master (231 frames, 4096 x 4096, detected on the 2048 px grid), `--lat -29.26 --dec-top 60`, v0.2.2.
 Without `--lat` the latitude from the stars is 29.173° S ± 0.087° (95 % range 28.988° to 29.336°); the other numbers are the same.
 
 | Number | Reference | star-trails |
