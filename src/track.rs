@@ -53,6 +53,55 @@ pub fn heads(prev: &[u8], cur: &[u8], w: usize, h: usize, d: &Detect) -> Vec<(f6
     components(&mask, w, h).into_iter().filter(|c| c.0 >= d.area_min && c.0 <= d.area_max).map(|c| (c.1, c.2)).collect()
 }
 
+/// Moving cloud between two frames: the sky background (the median of each block of `CLOUD_BLOCK` px, which a star
+/// moving inside the block does not change) that changes by more than 3 grey levels, or 4 times the spread of the
+/// change over the frame, after the change of the whole sky is taken off. Returns the cloudy blocks (grown by one
+/// block) as a grid of bw x bh and the share of blocks marked.
+pub const CLOUD_BLOCK: usize = 32;
+pub fn cloud_blocks(prev: &[u8], cur: &[u8], w: usize, h: usize) -> (Vec<bool>, usize, f64) {
+    let b = CLOUD_BLOCK;
+    let (bw, bh) = (w.div_ceil(b), h.div_ceil(b));
+    let med = |g: &[u8], bx: usize, by: usize| -> f64 {
+        let mut hist = [0u32; 256];
+        let mut n = 0;
+        for y in by * b..((by + 1) * b).min(h) {
+            for &v in &g[y * w + bx * b..y * w + ((bx + 1) * b).min(w)] {
+                hist[v as usize] += 1;
+                n += 1;
+            }
+        }
+        let (mut c, mut k) = (0, 0);
+        while k < 255 && c + hist[k] <= n / 2 {
+            c += hist[k];
+            k += 1;
+        }
+        k as f64
+    };
+    let dv: Vec<f64> = (0..bw * bh).into_par_iter().map(|i| med(cur, i % bw, i / bw) - med(prev, i % bw, i / bw)).collect();
+    if dv.is_empty() {
+        return (vec![], bw, 0.0);
+    }
+    let m = percentile(&dv, 50.0);
+    let dev: Vec<f64> = dv.iter().map(|v| (v - m).abs()).collect();
+    let lim = (4.0 * 1.4826 * percentile(&dev, 50.0)).max(3.0);
+    let raw: Vec<bool> = dev.iter().map(|&v| v > lim).collect();
+    let mut grown = raw.clone();
+    for by in 0..bh {
+        for bx in 0..bw {
+            if raw[by * bw + bx] {
+                for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                    let (x, y) = (bx as i64 + dx, by as i64 + dy);
+                    if x >= 0 && y >= 0 && (x as usize) < bw && (y as usize) < bh {
+                        grown[y as usize * bw + x as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    let share = grown.iter().filter(|c| **c).count() as f64 / grown.len() as f64;
+    (grown, bw, share)
+}
+
 /// Box average by a whole factor (OpenCV INTER_AREA for whole factors).
 pub fn box_down(g: &[u8], w: usize, h: usize, f: usize) -> (usize, usize, Vec<u8>) {
     if f <= 1 {
@@ -130,6 +179,9 @@ pub struct Scan {
     pub scenes: crate::scenes::Scenes,
     /// Frame gap of the differences that gave the heads (1 unless the stars move little against their size).
     pub diff_gap: usize,
+    /// Per difference: the share of the frame with moving cloud (over 0.5: no heads taken), and the heads left out on cloud.
+    pub cloud_share: Vec<f64>,
+    pub cloud_heads: usize,
     /// Cells (detection grid, side `cell`) where heads kept appearing: captions, lights.
     pub static_cells: Vec<(i64, i64)>,
     pub cell: f64,
@@ -407,8 +459,10 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
     let in_mask = |p: &(f64, f64)| masks.iter().any(|m| p.0 >= m[0] && p.0 < m[0] + m[2] && p.1 >= m[1] && p.1 < m[1] + m[3]);
     let outside = |p: &(f64, f64)| circle.is_some_and(|c| (p.0 - c.cx).hypot(p.1 - c.cy) >= 0.95 * c.r);
     // heads of frame k + 1: the positive difference of frames k + 1 - g and k + 1 (entries before g - 1 stay empty)
-    let pass = |g: usize| -> Result<(Vec<Vec<(f64, f64)>>, Vec<u8>, usize, usize, usize), String> {
+    let pass = |g: usize| -> Result<(Vec<Vec<(f64, f64)>>, Vec<u8>, usize, usize, usize, Vec<f64>, usize), String> {
         let mut heads_all: Vec<Vec<(f64, f64)>> = vec![vec![]; g - 1];
+        let mut cloud: Vec<f64> = vec![0.0; g - 1];
+        let mut clouded = 0;
         let mut stack = vec![0u8; w * h];
         let mut last_used = 0;
         let (mut masked, mut out_c) = (0, 0);
@@ -426,11 +480,28 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
             }
             let mut all = std::mem::take(&mut prev);
             all.extend(g2);
-            let hs: Vec<Vec<(f64, f64)>> = all
+            // heads on moving cloud are left out; a difference with most of the sky clouded gives none
+            let hs: Vec<(Vec<(f64, f64)>, f64, usize)> = all
                 .par_windows(g + 1)
-                .map(|p| if used[p[0].0] && used[p[g].0] { heads(&p[0].1, &p[g].1, w, h, d) } else { vec![] })
+                .map(|p| {
+                    if !(used[p[0].0] && used[p[g].0]) {
+                        return (vec![], 0.0, 0);
+                    }
+                    let mut v = heads(&p[0].1, &p[g].1, w, h, d);
+                    let (cb, bw, share) = cloud_blocks(&p[0].1, &p[g].1, w, h);
+                    if share > 0.5 {
+                        let n = v.len();
+                        return (vec![], share, n);
+                    }
+                    let n0 = v.len();
+                    v.retain(|q| !cb[(q.1 as usize / CLOUD_BLOCK) * bw + q.0 as usize / CLOUD_BLOCK]);
+                    let n = n0 - v.len();
+                    (v, share, n)
+                })
                 .collect();
-            for mut v in hs {
+            for (mut v, share, nc) in hs {
+                cloud.push(share);
+                clouded += nc;
                 let n0 = v.len();
                 v.retain(|p| !in_mask(p));
                 masked += n0 - v.len();
@@ -444,7 +515,7 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
             i = j;
             progress(0.35 + 0.65 * i as f32 / frames.len() as f32);
         }
-        Ok((heads_all, stack, last_used, masked, out_c))
+        Ok((heads_all, stack, last_used, masked, out_c, cloud, clouded))
     };
     // stars that move little against their own size leave weak differences between neighbouring frames: while the
     // differences find under a quarter of the star dots, the frame gap doubles (up to 8)
@@ -464,7 +535,7 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         gap *= 2;
         best = next;
     }
-    let (mut heads_all, stack, last_used, masked, out_c) = best;
+    let (mut heads_all, stack, last_used, masked, out_c, cloud_share, cloud_heads) = best;
     // a spot that shows a head in more than 30 % of the differences is not a moving star
     let cell = (4.0 * d.side / 1024.0).max(4.0);
     let mut count: std::collections::HashMap<(i64, i64), usize> = Default::default();
@@ -509,6 +580,8 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         cell,
         scenes: crate::scenes::split(&thumbs, 10),
         diff_gap: gap,
+        cloud_share,
+        cloud_heads,
     })
 }
 
@@ -920,21 +993,27 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle
                 v.extend(vec![0.0; l.extra()]);
                 v.extend([eqd.u, eqd.w, eqd.a]);
                 starts.push(v);
-                // a normal lens with no image circle also starts at the frame centre: a field facing the equator has near
-                // straight trails, and the equidistant centre can drift far off the frame
-                let normal = circle.is_none() && matches!(l, Lens::Rectilinear | Lens::Brown { .. });
-                let centres: &[(f64, f64)] = if normal { &[(c0.cx, c0.cy), (w as f64 / 2.0, h as f64 / 2.0)] } else { &[(c0.cx, c0.cy)] };
-                for &(cx, cy) in centres {
-                    for &k0 in &ks {
-                        for du in [0.0, 0.2, -0.2] {
-                            let mut v = vec![cx, cy, k0];
-                            v.extend(l.params());
-                            v.extend([eqd.u + du, eqd.w, eqd.a]);
-                            starts.push(v);
-                        }
+                for &k0 in &ks {
+                    for du in [0.0, 0.2, -0.2] {
+                        let mut v = vec![c0.cx, c0.cy, k0];
+                        v.extend(l.params());
+                        v.extend([eqd.u + du, eqd.w, eqd.a]);
+                        starts.push(v);
                     }
                 }
-                fit_held(p, Model::Fisheye(l), Hold { turn: hold.turn.map(|_| eqd.a), ..hold }, &starts)?
+                let from_eqd = fit_held(p, Model::Fisheye(l), Hold { turn: hold.turn.map(|_| eqd.a), ..hold }, &starts);
+                // a normal lens with no image circle also runs its own grid of starts with the centre held at the frame
+                // centre, then freed: a field facing the equator has near straight trails, and the equidistant centre
+                // (and its pole) can lie far off the frame
+                let from_centre = (circle.is_none() && hold.center.is_none() && matches!(l, Lens::Rectilinear | Lens::Brown { .. }))
+                    .then(|| fit_circle(p, w, h, Model::Fisheye(l), None, Hold { center: Some((w as f64 / 2.0, h as f64 / 2.0)), ..hold }).and_then(|g| fit_held(p, Model::Fisheye(l), hold, &[g.q.clone()])))
+                    .and_then(|r| r.ok());
+                match (from_eqd, from_centre) {
+                    (Ok(a), Some(b)) => if b.median_px < a.median_px { b } else { a },
+                    (Ok(a), None) => a,
+                    (Err(_), Some(b)) => b,
+                    (Err(e), None) => return Err(e),
+                }
             };
             let bw = half / 16.0;
             let by_radius = (0..16)
@@ -1082,6 +1161,34 @@ pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn moving_cloud_is_masked_moving_stars_are_not() {
+        let (w, h) = (640, 480);
+        let mut rng = crate::slope::NpRng::new(3);
+        let stars: Vec<(usize, usize)> = (0..1500).map(|_| ((rng.uniform(5.0, 630.0)) as usize, (rng.uniform(5.0, 470.0)) as usize)).collect();
+        let frame = |shift: usize, cloud: Option<usize>| {
+            let mut g = vec![20u8; w * h];
+            for &(x, y) in &stars {
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    g[(y + dy) * w + (x + shift + dx).min(w - 1)] = 200;
+                }
+            }
+            if let Some(cx) = cloud {
+                for y in 100..300 {
+                    for x in cx..(cx + 200).min(w) {
+                        g[y * w + x] = 45;
+                    }
+                }
+            }
+            g
+        };
+        let (_, _, s) = cloud_blocks(&frame(0, None), &frame(3, None), w, h);
+        assert!(s < 0.01, "stars alone: {s}");
+        let (cb, bw, s) = cloud_blocks(&frame(0, Some(100)), &frame(3, Some(160)), w, h);
+        assert!(s > 0.05 && s < 0.5, "cloud: {s}");
+        assert!(cb[(200 / CLOUD_BLOCK) * bw + 130 / CLOUD_BLOCK] && !cb[(420 / CLOUD_BLOCK) * bw + 600 / CLOUD_BLOCK]);
+    }
+
 
     #[test]
     fn predicted_pairs_follow_fast_stars() {
