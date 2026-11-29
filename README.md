@@ -143,7 +143,8 @@ Latitude = 90° − (angle of the pole from the lens axis) needs a camera that p
 The results say "Latitude: not measurable from this framing (the camera does not point straight up)" and give the reason when:
 
 - the lens rule is rectilinear or Brown (a normal lens cannot reach the horizon), or the field across the frame is under 120°,
-- the pole lies at the edge of the frame,
+- the pole lies at the edge of the frame (not in the two-pole mode, see [Near the equator](#near-the-equator)),
+- one photo has no image circle and no `--fov`, so the lens field is not measured,
 - the lens rules, or the fits with the centre held and fitted, give latitudes more than 3° apart.
 
 A camera aimed at the pole gives the direction of the pole, but not its height above the horizon, unless the horizon is in view.
@@ -164,6 +165,35 @@ The ± of the latitude covers only the resampling of the star pairs. Two more ch
 
 When either range is wider than 1° (and not over 3°), the results say in amber: "The footage does not pin the lens down; the latitude range is A to B."
 All latitudes assume the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees.
+
+## Near the equator
+
+Near the equator both celestial poles sit near the horizon, on opposite sides, and a fisheye pointed up sees both.
+Every trail is a circle about one axis. The axis has two ends: the south pole on one horizon and the north pole on the other.
+Trails near the celestial equator run straight across the zenith.
+
+The results give both ends of the axis: the pixel and the angle from the lens axis of each, or how far outside the field it is.
+The sense of rotation tells which end is south: seen from the camera, the sky turns clockwise about the south pole (unless the footage is mirrored).
+A photo has no sense of rotation, so its two ends are named by their side of the frame.
+
+When the far end is in view, or less than 10° outside the field, the two-pole mode is on:
+
+- Each end is fitted again from its own half of the sky, with the lens held. Each end gives the latitude:
+  north end: latitude = 90° − (angle of the north end from the lens axis);
+  south end: latitude = −(90° − angle of the south end from the lens axis).
+  The results give both latitudes, their mean and their difference.
+- The two ends of one axis are opposite, so their angles from the lens axis add to 180° for any camera direction.
+  In the split fit the sum differs from 180° by the difference of the two latitudes.
+  A sum away from 180° shows that the two halves of the sky do not agree on one axis under the lens rule, centre and scale used.
+- A camera tilt toward one pole moves the lens axis along the pole line. Both ends then give the same latitude, off by the tilt.
+  The star motion alone cannot tell this tilt from the latitude: that needs the horizon or a level.
+- A latitude less than 1° from 0 is reported as "Equator: both poles on the horizon".
+- The declination layout runs from the visible end (bottom, −90°) to the far end (top, +90°).
+  The circles about the visible end are amber, the circles about the far end blue, and the celestial equator white.
+
+For one photo the lens field must be measured (an image circle) or given (`--fov`). Otherwise the place of the far end, and the latitude, are not known.
+In a stacked photo the bright trails can hide the step at the edge of the image circle; the circle is then found from the outer edge of the lit disk.
+The JSON output holds both ends and the split fit under `two_pole`.
 
 ## Download and run
 
@@ -442,6 +472,7 @@ cargo test --release
 The tests cover the Rodrigues rotation, the camera round trips, a synthetic fisheye video fitted back to its lens and axis,
 a synthetic 360 video fitted back to its pole and latitude, a synthetic fisheye video on the zenith that gives back its latitude (35° S),
 a synthetic photo fitted back to its pole,
+synthetic equator footage and photos (latitude 0, 5° N and 5° S, and a camera tilt of 2° toward the north pole) fitted back to both ends of the axis,
 the slope of a fixed sky (about 0) and of a drifting sky (about 0.25), the control skies of a northern sky on a wide frame
 (one rotation fits at every gap), and the NumPy random generator.
 

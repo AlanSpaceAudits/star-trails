@@ -486,6 +486,9 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         blocks,
         details,
     });
+    if let Some(sec) = crate::twopole::section(a).filter(|_| a.two_pole.as_ref().is_some_and(|t| t.active || t.off_reason.is_some())) {
+        out.push(sec);
+    }
 
     // 5. rotation test
     if let Some(gt) = &a.gaps {

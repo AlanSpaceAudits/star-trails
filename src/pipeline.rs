@@ -166,6 +166,8 @@ pub struct Analysis {
     pub center_on_circle: bool,
     pub lat: LatChecks,
     pub mirrored: bool,
+    /// Both ends of the axis.
+    pub two_pole: Option<crate::twopole::TwoPole>,
 }
 
 /// Other latitudes from the same footage, to show how firmly the footage fixes it.
@@ -338,6 +340,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut drop_rules = vec![];
     let (mut outside_heads, mut circle_full) = (0, None);
     let mut lat_checks = LatChecks::default();
+    let mut split_src: Option<(Vec<[f64; 4]>, Model, Vec<f64>)> = None;
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
         LensRow { model: l, params: 3 + l.extra(), median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
@@ -454,6 +457,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             }
         );
         let r = (full, t.s, Some(t.a));
+        split_src = Some((pr.clone(), model, t.q.clone()));
         gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side, d.step));
         masked_heads = sc.masked_heads;
         static_heads = sc.static_heads;
@@ -465,8 +469,9 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     // edge of the covered sky: the image circle, the frame corners for a wide frame, else half the shorter side
     let lim = match cam {
         Cam::Fisheye(f) => {
-            let r = match (circle_full, w.max(h) as f64 / w.min(h) as f64 > 1.2) {
-                (Some(c), _) => c.r,
+            let photo_r = photo.as_ref().and_then(|p| p.circle).map(|c| c.2);
+            let r = match (circle_full.map(|c| c.r).or(photo_r), w.max(h) as f64 / w.min(h) as f64 > 1.2) {
+                (Some(r), _) => r,
                 (None, true) => [(0.0, 0.0), (w as f64, 0.0), (0.0, h as f64), (w as f64, h as f64)].iter().map(|p| (p.0 - f.cx).hypot(p.1 - f.cy)).fold(0.0, f64::max),
                 (None, false) => w.min(h) as f64 / 2.0,
             };
@@ -479,6 +484,22 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         sky.dec_top = t;
     }
     let lat_est = Some(LatEstimate::new(s, sky.south, &boot, boot_method));
+    // both ends of the axis: the far end near the covered sky turns on the two-pole layout and the split fit
+    let field_known = photo.as_ref().is_none_or(|p| p.circle.is_some() || o.fov.is_some());
+    let mut two_pole = crate::twopole::ends(&cam, &sky, w, h, field_known, sky::lat_from_axis(s));
+    if two_pole.active {
+        if o.dec_top.is_none() {
+            sky.dec_top = 90.0;
+        }
+        two_pole.split = match (&split_src, &photo) {
+            (Some((pr, m, q)), _) => crate::twopole::split_track(pr, *m, q, sky.pole, sky.south),
+            (None, Some(p)) => crate::twopole::split_photo(p, sky.pole, sky.south),
+            _ => None,
+        };
+        if let Some(sp) = &two_pole.split {
+            two_pole.equator = sp.mean_deg.abs() < crate::twopole::EQUATOR_DEG;
+        }
+    }
     if let Some(e) = &lat_est {
         let sign = if e.deg < 0.0 { -1.0 } else { 1.0 };
         for r in lat_checks.rules.iter_mut() {
@@ -523,7 +544,10 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
         let (px, py, _) = f.pix(sky.pole);
         let edge = 0.05 * w.min(h) as f64;
-        if px < edge || py < edge || px > w as f64 - edge || py > h as f64 - edge {
+        if !field_known {
+            why.push("the lens field is not measured: no image circle was found and no --fov was given".to_string());
+        }
+        if !two_pole.active && (px < edge || py < edge || px > w as f64 - edge || py > h as f64 - edge) {
             why.push("the pole lies at the edge of the frame".to_string());
         }
         let rule_spread = lat_checks.rule_range.map_or(0.0, |(a, b)| b - a);
@@ -587,17 +611,27 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     }
     let input_img = if built { load_rgb_m(&frames[view_frame], o.mirrored)? } else { src_img.clone() };
     let mut input_circles = input_img.clone();
-    sky::circles_input(&mut input_circles, &cam, &sky);
     let mut pano_circles = pano.clone();
-    sky::circles_pano(&mut pano_circles, &sky);
     let mut cel_circles = cel.clone();
-    sky::circles_cel(&mut cel_circles, &sky);
+    if two_pole.active {
+        crate::twopole::circles_input(&mut input_circles, &cam, &sky);
+        crate::twopole::circles_pano(&mut pano_circles, &sky);
+        crate::twopole::circles_cel(&mut cel_circles, &sky);
+    } else {
+        sky::circles_input(&mut input_circles, &cam, &sky);
+        sky::circles_pano(&mut pano_circles, &sky);
+        sky::circles_cel(&mut cel_circles, &sky);
+    }
     let (stack, stack_circles) = match stack {
         Some((_, rgb)) => {
             let f = rgb.width() as f64 / w as f64;
             let c = scale_cam(&cam, f, rgb.width() as usize, rgb.height() as usize);
             let mut sc = rgb.clone();
-            sky::circles_input(&mut sc, &c, &sky);
+            if two_pole.active {
+                crate::twopole::circles_input(&mut sc, &c, &sky);
+            } else {
+                sky::circles_input(&mut sc, &c, &sky);
+            }
             (Some(rgb), Some(sc))
         }
         None => (None, None),
@@ -674,6 +708,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         center_on_circle: o.center_on_circle,
         lat: lat_checks,
         mirrored: o.mirrored,
+        two_pole: Some(two_pole),
     })
 }
 
@@ -760,6 +795,7 @@ impl Analysis {
             "center_on_circle": self.center_on_circle,
             "frames_drop_rules": self.drop_rules,
             "latitude_checks": self.lat,
+            "two_pole": self.two_pole,
             "frames_used": self.used.iter().filter(|u| **u).count(),
             "frames_dropped": self.used.iter().filter(|u| !**u).count(),
             "frame_range": self.range_note,
