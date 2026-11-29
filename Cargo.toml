@@ -1,6 +1,6 @@
 [package]
 name = "star-trails"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 license = "MIT"
 description = "Fits star-trail footage to one fixed rotation pole and tests whether the stars keep their separations"
