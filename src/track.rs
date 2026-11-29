@@ -126,6 +126,9 @@ pub struct Scan {
     /// Share of star-pixel changes between frames that are a star leaving a pixel (near 0 when trails build up).
     pub leave_share: f64,
     pub last_used: usize,
+    /// Cells (detection grid, side `cell`) where heads kept appearing: captions, lights.
+    pub static_cells: Vec<(i64, i64)>,
+    pub cell: f64,
 }
 
 /// Frame minus its local mean (box of side 2r + 1), clipped at 0.
@@ -352,8 +355,14 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
     let used: Vec<bool> = (0..frames.len()).map(|i| !dropped.contains(&i)).collect();
     let means: Vec<f64> = st.iter().map(|s| s.mean).collect();
     let circle = if o.circle {
+        // the lens edge stands out best against a bright sky: the brightest frames (twilight, day) when the clip
+        // has some, else a spread of the used frames
+        let mm = percentile(&means, 50.0);
+        let mut by_mean: Vec<usize> = (0..frames.len()).collect();
+        by_mean.sort_by(|a, b| means[*b].total_cmp(&means[*a]));
+        let bright: Vec<usize> = by_mean.iter().copied().take(15).filter(|&i| means[i] > mm + 20.0).collect();
         let u: Vec<usize> = (0..frames.len()).filter(|&i| used[i]).collect();
-        let pick: Vec<usize> = (0..u.len().min(31)).map(|k| u[k * u.len() / u.len().min(31).max(1)]).collect();
+        let pick: Vec<usize> = if bright.len() >= 5 { bright } else { (0..u.len().min(31)).map(|k| u[k * u.len() / u.len().min(31).max(1)]).collect() };
         let g: Vec<Vec<u8>> = pick.par_iter().map(|&k| load(&frames[k]).map(|f| f.2)).collect::<Result<_, _>>()?;
         let mut med = vec![0u8; w * h];
         med.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -430,6 +439,7 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         let c = ((p.0 / cell).floor() as i64, (p.1 / cell).floor() as i64);
         (-1..=1).any(|dy| (-1..=1).any(|dx| count.get(&(c.0 + dx, c.1 + dy)).is_some_and(|&n| n > lim)))
     };
+    let static_cells: Vec<(i64, i64)> = count.iter().filter(|(_, &n)| n > lim).map(|(c, _)| *c).collect();
     let mut stat = 0;
     for v in heads_all.iter_mut() {
         let n0 = v.len();
@@ -451,6 +461,8 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         builds_up,
         leave_share,
         last_used,
+        static_cells,
+        cell,
     })
 }
 
@@ -561,6 +573,8 @@ pub struct TrackFit {
     pub w: f64,
     pub a: f64,
     pub pairs: usize,
+    /// Pairs kept in the last refit (misses under 3 x the median, at least 1.5 px).
+    pub inliers: usize,
     pub cost: f64,
     pub nfev: usize,
     #[serde(skip)]
@@ -580,6 +594,8 @@ const OPTS: lm::Opts = lm::Opts { soft_l1: Some(2.0), jac_scale: false };
 pub struct Hold {
     pub center: Option<(f64, f64)>,
     pub turn: Option<f64>,
+    /// Lens scale k (fisheye), detection-grid px.
+    pub scale: Option<f64>,
 }
 
 impl Hold {
@@ -588,7 +604,7 @@ impl Hold {
         (0..n)
             .filter(|&i| {
                 let fish = matches!(m, Model::Fisheye(_));
-                !(fish && self.center.is_some() && i < 2) && !(self.turn.is_some() && i == n - 1)
+                !(fish && self.center.is_some() && i < 2) && !(fish && self.scale.is_some() && i == 2) && !(self.turn.is_some() && i == n - 1)
             })
             .collect()
     }
@@ -601,6 +617,9 @@ impl Hold {
         if let Some(a) = self.turn {
             let n = x.len();
             x[n - 1] = a;
+        }
+        if let (Model::Fisheye(_), Some(k)) = (m, self.scale) {
+            x[2] = k;
         }
         for (k, &i) in free.iter().enumerate() {
             x[i] = q[k];
@@ -631,8 +650,30 @@ pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Re
         .filter(|(c, _, _)| c.is_finite())
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .ok_or("the fit did not converge")?;
+    // mismatched pairs still pull a soft-L1 fit (they move the pole away from the equator): fit again twice on the
+    // pairs that miss by less than 3 x the median (at least 1.5 px)
+    let (mut x, mut nfev, mut inliers) = (x, r.nfev, p.len());
+    for _ in 0..2 {
+        let e: Vec<f64> = residuals(&x, p, m).chunks(2).map(|c| c[0].hypot(c[1])).collect();
+        let lim = (3.0 * percentile(&e, 50.0)).max(1.5);
+        let keep: Vec<[f64; 4]> = p.iter().zip(&e).filter(|(_, e)| **e < lim).map(|(q, _)| *q).collect();
+        if keep.len() < 20 || keep.len() == inliers {
+            break;
+        }
+        inliers = keep.len();
+        let x0 = x.clone();
+        let f = |q: &[f64]| residuals(&hold.expand(m, &x0, &free, q), &keep, m);
+        let q0: Vec<f64> = free.iter().map(|&i| x0[i]).collect();
+        let r2 = lm::solve_opts(f, &q0, OPTS);
+        nfev += r2.nfev;
+        if r2.x.iter().all(|v| v.is_finite()) {
+            x = hold.expand(m, &x0, &free, &r2.x);
+        }
+    }
+    let fun = residuals(&x, p, m);
+    let cost = if inliers == p.len() { cost } else { lm::robust_cost(&fun, &OPTS) };
     let (cam, s, u, w, a) = m.unpack(&x);
-    let e: Vec<f64> = r.fun.chunks(2).map(|c| c[0].hypot(c[1])).collect();
+    let e: Vec<f64> = fun.chunks(2).map(|c| c[0].hypot(c[1])).collect();
     Ok(TrackFit {
         cam,
         s,
@@ -640,8 +681,9 @@ pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Re
         w,
         a,
         pairs: p.len(),
+        inliers,
         cost,
-        nfev: r.nfev,
+        nfev,
         q: x,
         median_px: percentile(&e, 50.0),
         p75_px: percentile(&e, 75.0),

@@ -41,7 +41,70 @@ pub fn load_gray_m(path: &Path, mirror: bool) -> Result<(usize, usize, Vec<u8>),
 }
 
 pub fn load_rgb(path: &Path) -> Result<RgbImage, String> {
+    if is_fits(path) {
+        return read_fits(path);
+    }
     image::open(path).map(|i| i.to_rgb8()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub fn is_fits(path: &Path) -> bool {
+    matches!(path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("fits") | Some("fit") | Some("fts"))
+}
+
+/// FITS primary image (BITPIX 8, 16, 32, -32 or -64; one plane, or three planes as RGB), stretched to 8 bits
+/// between the 0.1 and 99.95 percentiles. FITS stores the bottom row first; rows are turned to the usual order.
+pub fn read_fits(path: &Path) -> Result<RgbImage, String> {
+    let e = |m: &str| format!("{}: {m}", path.display());
+    let bytes = std::fs::read(path).map_err(|x| e(&x.to_string()))?;
+    let h = crate::metadata::fits_header(path).ok_or_else(|| e("not a FITS file"))?;
+    let get = |k: &str| h.iter().find(|c| c.0 == k).and_then(|c| c.1.parse::<f64>().ok());
+    let bitpix = get("BITPIX").ok_or_else(|| e("no BITPIX"))? as i32;
+    let (w, hh) = (get("NAXIS1").ok_or_else(|| e("no NAXIS1"))? as usize, get("NAXIS2").ok_or_else(|| e("no NAXIS2"))? as usize);
+    let planes = if get("NAXIS").unwrap_or(2.0) >= 3.0 { get("NAXIS3").unwrap_or(1.0) as usize } else { 1 };
+    let (bzero, bscale) = (get("BZERO").unwrap_or(0.0), get("BSCALE").unwrap_or(1.0));
+    // header length: blocks of 2880 bytes up to the END card
+    let mut start = 0;
+    while start + 2880 <= bytes.len() {
+        let blk = &bytes[start..start + 2880];
+        start += 2880;
+        if blk.chunks(80).any(|c| c.starts_with(b"END ") || c == b"END") {
+            break;
+        }
+    }
+    let bpp = (bitpix.unsigned_abs() / 8) as usize;
+    let n = w * hh * planes.min(3);
+    if bytes.len() < start + n * bpp {
+        return Err(e("the data are shorter than the header says"));
+    }
+    let val = |i: usize| -> f64 {
+        let b = &bytes[start + i * bpp..start + (i + 1) * bpp];
+        let raw = match bitpix {
+            8 => b[0] as f64,
+            16 => i16::from_be_bytes([b[0], b[1]]) as f64,
+            32 => i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            -32 => f32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            -64 => f64::from_be_bytes(b.try_into().unwrap()),
+            _ => f64::NAN,
+        };
+        bzero + bscale * raw
+    };
+    let v: Vec<f64> = (0..n).map(val).collect();
+    let mut s: Vec<f64> = v.iter().copied().filter(|x| x.is_finite()).step_by(7).collect();
+    if s.is_empty() {
+        return Err(e("no finite pixel values"));
+    }
+    s.sort_by(f64::total_cmp);
+    let (lo, hi) = (s[(s.len() - 1) * 1 / 1000], s[(s.len() - 1) * 9995 / 10000]);
+    let sc = |x: f64| (((x - lo) / (hi - lo).max(1e-12)) * 255.0).clamp(0.0, 255.0) as u8;
+    let mut img = RgbImage::new(w as u32, hh as u32);
+    for y in 0..hh {
+        for x in 0..w {
+            let i = y * w + x;
+            let px = if planes >= 3 { [sc(v[i]), sc(v[i + w * hh]), sc(v[i + 2 * w * hh])] } else { [sc(v[i]); 3] };
+            img.put_pixel(x as u32, (hh - 1 - y) as u32, image::Rgb(px));
+        }
+    }
+    Ok(img)
 }
 
 fn png_gamma(bytes: &[u8]) -> Option<u32> {
@@ -75,6 +138,11 @@ fn png_table(g: f64) -> [u8; 256] {
 /// Grayscale image as OpenCV's imread(..., IMREAD_GRAYSCALE) gives it. For colour PNG files OpenCV asks libpng for
 /// rgb_to_gray with weights 0.299 / 0.587; libpng then works in linear light when the file has a gAMA chunk.
 pub fn load_gray(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
+    if is_fits(path) {
+        let im = read_fits(path)?;
+        let (w, h) = (im.width() as usize, im.height() as usize);
+        return Ok((w, h, im.as_raw().chunks(3).map(|p| ((9797 * p[0] as u32 + 19234 * p[1] as u32 + 3737 * p[2] as u32 + 16384) >> 15) as u8).collect()));
+    }
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let img = image::load_from_memory(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let (w, h) = (img.width() as usize, img.height() as usize);

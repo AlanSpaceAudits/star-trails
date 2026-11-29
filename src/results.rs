@@ -438,11 +438,15 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         }
         lr.push(("Zenith used".into(), vec![t(a.sky.zenith_from.clone())]));
         if let Some(why) = &nm {
-            blocks.push(Block::Sentence(vec![d("Latitude: not measurable from this framing (the camera does not point straight up).")]));
-            blocks.push(Block::Sentence(vec![t(format!("Why: {why}."))]));
-            blocks.push(Block::Sentence(vec![t(
-                "A camera aimed at the pole gives the direction of the pole, but not its height above the horizon, unless the horizon is in view.",
-            )]));
+            if why.starts_with("the fit is not good enough") {
+                blocks.push(Block::Sentence(vec![d(format!("Latitude: not measurable: {why}."))]));
+            } else {
+                blocks.push(Block::Sentence(vec![d("Latitude: not measurable from this framing (the camera does not point straight up).")]));
+                blocks.push(Block::Sentence(vec![t(format!("Why: {why}."))]));
+                blocks.push(Block::Sentence(vec![t(
+                    "A camera aimed at the pole gives the direction of the pole, but not its height above the horizon, unless the horizon is in view.",
+                )]));
+            }
             if let Some(l) = a.lat_given {
                 blocks.push(Block::Rows(vec![("Latitude given".into(), vec![g(lat_text(l, true, 3))])]));
             }
@@ -540,6 +544,84 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             ("Controls".into(), vec![t(format!("{} stars, seed {}; {}", s.stars, s.seed, a.sim_note))]),
         ])],
     });
+    // optional checks, each in its own section, after the footage result
+    if let Some(m) = &a.metadata {
+        let mut rows: Vec<(String, Spans)> = m.fields.iter().map(|f| (f.name.clone(), vec![g(f.value.clone()), t(format!("  ({})", f.source))])).collect();
+        let mut blocks = vec![];
+        if let Some((la, src)) = &m.lat {
+            let mut v = vec![g(lat_text(*la, true, 4)), t(format!("  ({src})"))];
+            if let Some(e) = &a.lat_est {
+                let diff = if e.sign_known { e.deg - la } else { e.deg.abs() - la.abs() };
+                v.extend([t("; from the stars "), d(lat_text(e.deg, e.sign_known, 3)), t(", difference "), d(deg(diff.abs(), 3)), t(" = "), d(format!("{} km", num(diff.abs() * KM_PER_DEG, 1)))]);
+            }
+            rows.push(("Latitude in the files".into(), v));
+        }
+        if let Some((iv, src)) = &m.interval_s {
+            let turn = 360.0 * iv / 86164.1;
+            let mut v = vec![g(format!("{} s", num(*iv, 2))), t(format!(" ({src}) → turn {} per frame", deg(turn, 4)))];
+            if let (Some(tr), Some(dt)) = (&a.track, a.detect) {
+                v.extend([t("; the fit gives "), d(deg((tr.a / dt.step as f64).abs().to_degrees(), 4))]);
+            }
+            rows.push(("Time between frames".into(), v));
+        }
+        if m.mirrored_flag == Some(true) {
+            blocks.push(Block::Sentence(vec![d("The EXIF orientation says the image is mirrored: consider --mirrored.")]));
+        }
+        if rows.is_empty() {
+            rows.push(("Found".into(), vec![t("nothing beyond the pixels")]));
+        }
+        blocks.insert(0, Block::Rows(rows));
+        if !m.ocr.is_empty() {
+            blocks.push(Block::Table(vec!["caption region (OCR)".into(), "text read".into()], m.ocr.iter().map(|(r, x)| vec![t(r.clone()), g(x.replace('\n', " | "))]).collect(), None));
+        }
+        out.push(Section {
+            title: "What the files say".into(),
+            what: "Read from the files themselves, not from the stars. Shown next to the footage result as a check; not used in it unless you ask for it.".into(),
+            blocks,
+            details: vec![],
+        });
+    }
+    if let Some(l) = &a.lens_check {
+        let c = &l.check;
+        let mut rows = vec![
+            ("Camera".into(), vec![g(c.camera.clone().or(c.camera_query.clone().map(|q| format!("{q} (not in the database)"))).unwrap_or("-".into()))]),
+            ("Lens".into(), vec![g(c.lens.clone().or(c.lens_query.clone().map(|q| format!("{q} (not in the database)"))).unwrap_or("-".into()))]),
+            ("Focal length".into(), vec![g(c.focal_mm.map_or("-".into(), |f| format!("{} mm", num(f, 2))))]),
+            ("Pixel size".into(), vec![g(c.pixel_um.map_or("-".into(), |p| format!("{} µm", num(p, 3))))]),
+        ];
+        let stars_rule = match a.cam {
+            Cam::Fisheye(f) => f.model.name(),
+            _ => "360 frame",
+        };
+        rows.push((
+            "Projection".into(),
+            vec![g(c.projection.clone().unwrap_or("-".into())), t("; the stars picked "), d(stars_rule)],
+        ));
+        if let Some(fd) = c.field_deg {
+            let sf = a.fov_deg().unwrap_or(f64::NAN);
+            rows.push(("Field across the frame".into(), vec![g(deg(fd, 1)), t("; from the stars "), d(deg(sf, 1)), t(", difference "), d(deg((sf - fd).abs(), 1))]));
+        }
+        if let Some(la) = l.held_lat {
+            let sign = a.lat_est.as_ref().map_or(1.0, |e| if e.deg < 0.0 { -1.0 } else { 1.0 });
+            rows.push((
+                "Latitude with the lens from the database".into(),
+                vec![g(lat_text(la * sign, true, 3)), t(format!(" (median miss {} px); the footage-only result above is unchanged", num(l.held_median_px.unwrap_or(f64::NAN), 3)))],
+            ));
+        }
+        let mut blocks = vec![Block::Rows(rows)];
+        for n in &c.notes {
+            blocks.push(Block::Sentence(vec![t(n.clone())]));
+        }
+        if !c.sources.is_empty() {
+            blocks.push(Block::Sentence(vec![t(format!("Sources: {}", c.sources.join("; ")))]));
+        }
+        out.push(Section {
+            title: "Check against the lens database".into(),
+            what: "What the lens data says, next to the lens the stars picked.".into(),
+            blocks,
+            details: vec![],
+        });
+    }
     for n in &a.notes {
         if let Some(last) = out.last_mut() {
             last.details.push(Block::Rows(vec![("Note".into(), vec![t(n.clone())])]));
@@ -548,8 +630,24 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
     out
 }
 
-/// One neutral verdict built from the numbers.
+/// The line at the top of the results: what the numbers are derived from.
+pub fn badge(a: &Analysis) -> (String, Src) {
+    if a.mode == "with_checks" {
+        ("Footage result plus independent checks (each in its own section; the footage numbers are unchanged)".into(), Src::Derived)
+    } else {
+        ("Derived from the footage alone".into(), Src::Measured)
+    }
+}
+
+/// One neutral verdict built from the numbers, or the reason there is none.
 pub fn verdict(a: &Analysis) -> Spans {
+    if !a.no_verdict.is_empty() {
+        let mut v = vec![d(format!("No verdict: {}.", a.no_verdict.join("; ")))];
+        if a.lat.not_measurable.is_some() {
+            v.push(t(" Latitude: not measurable."));
+        }
+        return v;
+    }
     let s = &a.slope;
     let (r, f, dr) = (s.real.median, s.fixed.median, s.drift.median);
     let mut o = if r <= s.fixed.p90 && r < dr / 4.0 {
@@ -561,7 +659,7 @@ pub fn verdict(a: &Analysis) -> Spans {
     };
     o.extend([t("Slope "), m(format!("{}°/°", num(r, 4))), t(" against "), (format!("{}°/°", num(f, 4)), Src::Fixed), t(" for the fixed sky and "), (format!("{}°/°", num(dr, 4)), Src::Drift), t(" for the drifting sky.")]);
     if a.lat.not_measurable.is_some() {
-        o.extend([t(" "), d("Latitude: not measurable from this framing.")]);
+        o.extend([t(" "), d("Latitude: not measurable.")]);
     } else if let Some(wn) = &a.lat.warning {
         o.extend([t(" "), d(wn.clone())]);
     }
@@ -585,6 +683,7 @@ pub fn text(a: &Analysis, color: bool, details: bool) -> String {
     let dim = |s: &str| if color { format!("\x1b[2m{s}\x1b[0m") } else { s.to_string() };
     let line = |sp: &Spans| sp.iter().map(paint).collect::<String>();
     let mut o = String::new();
+    o += &format!("{}\n\n", paint(&badge(a)));
     if color {
         o += &LEGEND.iter().map(|(l, s)| paint(&(format!("■ {l}"), *s))).collect::<Vec<_>>().join("   ");
         o += "\n\n";
@@ -657,7 +756,8 @@ pub fn html(a: &Analysis) -> String {
             ),
         }
     };
-    let mut o = String::from("<div class=\"results\"><p class=\"legend\">");
+    let b = badge(a);
+    let mut o = format!("<div class=\"results\"><p class=\"badge {}\">{}</p><p class=\"legend\">", b.1.class(), esc(&b.0));
     o += &LEGEND.iter().map(|(l, s)| format!(r#"<span class="{}">■</span> {}"#, s.class(), esc(l))).collect::<Vec<_>>().join(" &nbsp; ");
     o += r#" &nbsp; <code class="formula-key">formula</code></p>"#;
     for (i, s) in sections(a).iter().enumerate() {
@@ -696,4 +796,5 @@ pub const HTML_CSS: &str = r#"
 .results details { margin:6px 0 4px; } .results summary { cursor:pointer; color:#a9a9b3; }
 .results .scroll { overflow-x:auto; }
 .results .verdict p { font-size:1.05rem; }
+.results .badge { font-weight:600; border:1px solid currentColor; border-radius:6px; padding:4px 10px; display:inline-block; }
 "#;

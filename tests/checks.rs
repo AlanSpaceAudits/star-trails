@@ -1,0 +1,139 @@
+//! Footage-only mode uses nothing but the pixels; the optional checks read what the files carry.
+
+use star_trails::camera::{axis, normalize, rotate, Fisheye, Lens};
+use star_trails::pipeline::{analyze, Opts};
+use std::f64::consts::PI;
+use std::path::Path;
+
+/// A stacked trail photo (fisheye, south pole 50 deg from the axis) as JPEG bytes.
+fn trail_jpeg() -> Vec<u8> {
+    let (w, h) = (600usize, 600usize);
+    let lens = Fisheye { cx: 300.0, cy: 300.0, k: 300.0 / (PI / 2.0), model: Lens::Equidistant };
+    let s = axis(50f64.to_radians(), 1.0);
+    let mut img = vec![0u8; w * h];
+    let mut st = 5u64;
+    let mut rnd = || {
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (st >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for _ in 0..400 {
+        let z = rnd();
+        let ph = rnd() * 2.0 * PI;
+        let v = normalize([(1.0 - z * z).sqrt() * ph.cos(), (1.0 - z * z).sqrt() * ph.sin(), z]);
+        let pts: Vec<_> = (0..40).map(|t| lens.pix(rotate(v, s, 0.008 * t as f64))).filter(|p| p.2 < 1.5).collect();
+        for p in pts.windows(2) {
+            star_trails::imgproc::line(&mut img, w, h, 1, (p[0].0, p[0].1), (p[1].0, p[1].1), &[220], 1.5);
+        }
+    }
+    let rgb: Vec<u8> = img.iter().flat_map(|&v| [v, v, v]).collect();
+    let mut out = vec![];
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8).unwrap();
+    out
+}
+
+/// JPEG with an EXIF block holding GPS 43 deg 30' S, 172 deg 42' E.
+fn with_gps(jpeg: &[u8]) -> Vec<u8> {
+    let mut t: Vec<u8> = b"II*\0".to_vec();
+    t.extend(8u32.to_le_bytes());
+    let entry = |tag: u16, typ: u16, n: u32, val: u32| -> Vec<u8> { [tag.to_le_bytes().to_vec(), typ.to_le_bytes().to_vec(), n.to_le_bytes().to_vec(), val.to_le_bytes().to_vec()].concat() };
+    // IFD0 at 8: one entry (GPS IFD pointer), next 0 -> 8 + 2 + 12 + 4 = 26
+    t.extend(1u16.to_le_bytes());
+    t.extend(entry(0x8825, 4, 1, 26));
+    t.extend(0u32.to_le_bytes());
+    // GPS IFD at 26: four entries -> data at 26 + 2 + 48 + 4 = 80
+    let lat_off = 80u32;
+    let lon_off = lat_off + 24;
+    t.extend(4u16.to_le_bytes());
+    t.extend(entry(1, 2, 2, u32::from_le_bytes(*b"S\0\0\0")));
+    t.extend(entry(2, 5, 3, lat_off));
+    t.extend(entry(3, 2, 2, u32::from_le_bytes(*b"E\0\0\0")));
+    t.extend(entry(4, 5, 3, lon_off));
+    t.extend(0u32.to_le_bytes());
+    for (a, b) in [(43u32, 1u32), (30, 1), (0, 1), (172, 1), (42, 1), (0, 1)] {
+        t.extend(a.to_le_bytes());
+        t.extend(b.to_le_bytes());
+    }
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend(t);
+    let mut out = jpeg[..2].to_vec();
+    out.extend([0xFF, 0xE1]);
+    out.extend(((app1.len() + 2) as u16).to_be_bytes());
+    out.extend(app1);
+    out.extend(&jpeg[2..]);
+    out
+}
+
+#[test]
+fn footage_only_ignores_exif() {
+    let dir = std::env::temp_dir().join(format!("st-checks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plain = trail_jpeg();
+    let (a, b) = (dir.join("plain.jpg"), dir.join("gps.jpg"));
+    std::fs::write(&a, &plain).unwrap();
+    std::fs::write(&b, with_gps(&plain)).unwrap();
+    let o = Opts { size: (200, 100), lens: Some(Lens::Equidistant), ..Opts::default() };
+    let quiet = |_: &str, _: f32| {};
+    let ra = analyze(&a, &o, &quiet).unwrap();
+    let rb = analyze(&b, &o, &quiet).unwrap();
+    assert!(ra.metadata.is_none() && rb.metadata.is_none());
+    assert_eq!(rb.mode, "footage_only");
+    assert_eq!(ra.lat_est.as_ref().unwrap().deg, rb.lat_est.as_ref().unwrap().deg);
+    assert_eq!(ra.slope.real.median, rb.slope.real.median);
+    assert_eq!(ra.pole_px, rb.pole_px);
+    // with the checks on, the GPS latitude is read and shown, and the footage numbers stay the same
+    let oc = Opts { with_checks: true, ..o.clone() };
+    let rc = analyze(&b, &oc, &quiet).unwrap();
+    let la = rc.metadata.as_ref().unwrap().lat.as_ref().unwrap().0;
+    assert!((la + 43.5).abs() < 1e-9, "{la}");
+    assert_eq!(rc.lat_est.as_ref().unwrap().deg, rb.lat_est.as_ref().unwrap().deg);
+    assert!(Opts { ocr: true, ..o.clone() }.validate().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fits_frame_with_site() {
+    let dir = std::env::temp_dir().join(format!("st-fits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (w, h) = (64usize, 48usize);
+    let mut head = String::new();
+    for c in [
+        "SIMPLE  =                    T".to_string(),
+        "BITPIX  =                   16".into(),
+        "NAXIS   =                    2".into(),
+        format!("NAXIS1  = {w:>20}"),
+        format!("NAXIS2  = {h:>20}"),
+        "BZERO   =                32768".into(),
+        "SITELAT = '-29 15 24'".into(),
+        "SITELONG=                -70.73".into(),
+        "DATE-OBS= '2026-11-27T23:15:00.5'".into(),
+        "XPIXSZ  =                 2.4".into(),
+        "END".into(),
+    ] {
+        head += &format!("{c:<80}");
+    }
+    while head.len() % 2880 != 0 {
+        head.push(' ');
+    }
+    let mut bytes = head.into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            // bottom row first: brightest at the bottom of the stored data
+            let v = (x * 10 + (h - 1 - y) * 1000) as i32 - 32768;
+            bytes.extend((v as i16).to_be_bytes());
+        }
+    }
+    while bytes.len() % 2880 != 0 {
+        bytes.push(0);
+    }
+    let p = dir.join("frame_0001.fits");
+    std::fs::write(&p, &bytes).unwrap();
+    let img = star_trails::imgproc::load_rgb(Path::new(&p)).unwrap();
+    assert_eq!((img.width(), img.height()), (w as u32, h as u32));
+    // the first stored row is the bottom of the picture
+    assert!(img.get_pixel(0, (h - 1) as u32)[0] > img.get_pixel(0, 0)[0]);
+    let m = star_trails::metadata::read(&dir, &[p.clone()]);
+    let (la, _) = m.lat.unwrap();
+    assert!((la + (29.0 + 15.0 / 60.0 + 24.0 / 3600.0)).abs() < 1e-9, "{la}");
+    assert_eq!(m.pixel_um, Some(2.4));
+    let _ = std::fs::remove_dir_all(&dir);
+}

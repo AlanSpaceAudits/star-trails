@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const IMAGE_EXT: [&str; 5] = ["png", "jpg", "jpeg", "tif", "tiff"];
+pub const IMAGE_EXT: [&str; 8] = ["png", "jpg", "jpeg", "tif", "tiff", "fits", "fit", "fts"];
 pub const VIDEO_EXT: [&str; 10] = ["mp4", "mov", "mkv", "avi", "webm", "m4v", "mts", "m2ts", "wmv", "mpg"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,12 +68,22 @@ pub struct Opts {
     pub interval: Option<f64>,
     /// Flip every frame left to right before anything else.
     pub mirrored: bool,
+    /// Outside sources as independent checks (metadata, OCR, lens database); false: the footage alone.
+    pub with_checks: bool,
+    pub ocr: bool,
+    pub lensfun: Option<PathBuf>,
+    pub allsky_csv: Option<PathBuf>,
+    pub camera: Option<String>,
+    pub lens_name: Option<String>,
+    pub focal: Option<f64>,
+    pub lens_from_db: bool,
+    pub interval_from_metadata: bool,
     pub credit: String,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, credit: String::new() }
     }
 }
 
@@ -166,6 +176,49 @@ pub struct Analysis {
     pub center_on_circle: bool,
     pub lat: LatChecks,
     pub mirrored: bool,
+    /// Why no fixed-or-drifting verdict is given; empty when it is.
+    pub no_verdict: Vec<String>,
+    /// "footage_only" or "with_checks".
+    pub mode: &'static str,
+    pub metadata: Option<crate::metadata::Metadata>,
+    pub lens_check: Option<LensDbResult>,
+}
+
+/// The lens database check and, with --lens-from-db, the fit with the lens held to it.
+#[derive(Clone, Debug, Serialize)]
+pub struct LensDbResult {
+    pub check: crate::lensdb::LensCheck,
+    /// Latitude, field and median miss with the lens held to the database values.
+    pub held_lat: Option<f64>,
+    pub held_field_deg: Option<f64>,
+    pub held_median_px: Option<f64>,
+}
+
+/// The all-sky camera and lens table that ships with the program.
+const ALLSKY_CSV: &str = include_str!("../data/allsky_lenses.csv");
+
+impl Opts {
+    /// Refuses outside-source options without --with-checks.
+    pub fn validate(&self) -> Result<(), String> {
+        let asked: Vec<&str> = [
+            (self.ocr, "--ocr"),
+            (self.lensfun.is_some(), "--lensfun"),
+            (self.allsky_csv.is_some(), "--allsky-table"),
+            (self.camera.is_some(), "--camera"),
+            (self.lens_name.is_some(), "--lens-name"),
+            (self.focal.is_some(), "--focal"),
+            (self.lens_from_db, "--lens-from-db"),
+            (self.interval_from_metadata, "--interval-from-metadata"),
+        ]
+        .iter()
+        .filter(|a| a.0)
+        .map(|a| a.1)
+        .collect();
+        if !self.with_checks && !asked.is_empty() {
+            return Err(format!("{} use outside sources: add --with-checks (the default is --footage-only)", asked.join(", ")));
+        }
+        Ok(())
+    }
 }
 
 /// Other latitudes from the same footage, to show how firmly the footage fixes it.
@@ -316,7 +369,40 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         None => (all_frames, None),
     };
     let last = frames.last().unwrap().clone();
-    let (w, h) = image::image_dimensions(&last).map(|d| (d.0 as usize, d.1 as usize)).map_err(|e| format!("{}: {e}", last.display()))?;
+    let (w, h) = if crate::imgproc::is_fits(&last) {
+        let hd = crate::metadata::fits_header(&last).ok_or(format!("{}: not a FITS file", last.display()))?;
+        let g = |k: &str| hd.iter().find(|c| c.0 == k).and_then(|c| c.1.parse::<f64>().ok()).unwrap_or(0.0) as usize;
+        (g("NAXIS1"), g("NAXIS2"))
+    } else {
+        image::image_dimensions(&last).map(|d| (d.0 as usize, d.1 as usize)).map_err(|e| format!("{}: {e}", last.display()))?
+    };
+    o.validate()?;
+    let metadata = o.with_checks.then(|| crate::metadata::read(input, &frames));
+    let mut o = o.clone();
+    if o.interval_from_metadata && o.interval.is_none() {
+        o.interval = metadata.as_ref().and_then(|m| m.interval_s.as_ref().map(|i| i.0));
+        if o.interval.is_none() {
+            notes.push("--interval-from-metadata: the files give no frame times; the turn is fitted".into());
+        }
+    }
+    let o = &o;
+    let lens_db = o.with_checks.then(|| {
+        let mut db = crate::lensdb::LensDb::default();
+        let tmp = std::env::temp_dir().join(format!("star-trails-allsky-{}.csv", std::process::id()));
+        if std::fs::write(&tmp, ALLSKY_CSV).is_ok() {
+            let _ = db.read_allsky(&tmp);
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if let Some(p) = &o.allsky_csv {
+            let _ = db.read_allsky(p);
+        }
+        if let Some(d) = &o.lensfun {
+            if let Err(e) = db.read_lensfun(d) {
+                notes.push(format!("lensfun: {e}"));
+            }
+        }
+        db
+    });
     let kind_auto = o.kind.is_none();
     let kind = match o.kind {
         Some(k) => k,
@@ -338,6 +424,8 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut drop_rules = vec![];
     let (mut outside_heads, mut circle_full) = (0, None);
     let mut lat_checks = LatChecks::default();
+    let mut lens_check: Option<LensDbResult> = None;
+    let mut static_boxes: Vec<[u32; 4]> = vec![];
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
         LensRow { model: l, params: 3 + l.extra(), median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
@@ -380,7 +468,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let circ = sc.circle.map(|c| (c.cx, c.cy, c.r));
         circle_full = sc.circle.map(|c| track::Circle { cx: c.cx * d.factor as f64, cy: c.cy * d.factor as f64, r: c.r * d.factor as f64, ..c });
         let turn_held = o.interval.map(|t| (t * d.step as f64 / 86164.1 * std::f64::consts::TAU).abs());
-        let hold = track::Hold { center: if o.center_on_circle { circ.map(|c| (c.0, c.1)) } else { None }, turn: turn_held };
+        let hold = track::Hold { center: if o.center_on_circle { circ.map(|c| (c.0, c.1)) } else { None }, turn: turn_held, scale: None };
         stack_gray = Some((sc.stack.clone(), sc.w, sc.h));
         view_frame = sc.last_used;
         heads_total = sc.heads.iter().map(|v| v.len()).sum();
@@ -443,7 +531,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         };
         let full = scale_cam(&t.cam, fd, w, h);
         progress("latitude: bootstrap of the pole (50 resamples)", 0.55);
-        boot = track::bootstrap_axes(&pr, model, track::Hold { center: hold.center, turn: hold.turn.map(|_| t.a) }, &t.q, 50, 7);
+        boot = track::bootstrap_axes(&pr, model, track::Hold { center: hold.center, turn: hold.turn.map(|_| t.a), scale: None }, &t.q, 50, 7);
         boot_method = format!(
             "50 resamples of the {} pairs, drawn with replacement; {} pole fitted again for each",
             sep(pr.len()),
@@ -453,9 +541,58 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                 (false, false) => "lens rule fixed; lens centre, scale and",
             }
         );
+        // lens database check, and the fit with the lens held to it when asked for
+        let m = metadata.clone().unwrap_or_default();
+        let cam_q = o.camera.clone().or(m.camera.clone());
+        let lens_q = o.lens_name.clone().or(m.lens.clone());
+        if let (Some(db), true) = (&lens_db, cam_q.is_some() || lens_q.is_some() || o.focal.or(m.focal_mm).is_some()) {
+            let chk = crate::lensdb::check(db, cam_q.as_deref(), lens_q.as_deref(), o.focal.or(m.focal_mm), m.pixel_um, (w, h));
+            let mut res = LensDbResult { check: chk.clone(), held_lat: None, held_field_deg: None, held_median_px: None };
+            if o.lens_from_db && !equirect {
+                if let (Some(rule), Some(k)) = (chk.rule, chk.k_px) {
+                    let kd = k / fd;
+                    let mut x0 = vec![circ.map_or(dw as f64 / 2.0, |c| c.0), circ.map_or(dh as f64 / 2.0, |c| c.1), kd];
+                    x0.extend(rule.params());
+                    x0.extend([t.u, t.w, t.a]);
+                    if let Ok(f) = track::fit_held(&pr, Model::Fisheye(rule), track::Hold { scale: Some(kd), ..hold }, &[x0]) {
+                        res.held_lat = Some(crate::sky::lat_from_axis(f.s));
+                        res.held_median_px = Some(f.median_px);
+                        res.held_field_deg = Some(2.0 * rule.inv(w.min(h) as f64 / 2.0 / k).to_degrees());
+                    }
+                }
+            }
+            lens_check = Some(res);
+        }
         let r = (full, t.s, Some(t.a));
         gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side, d.step));
         masked_heads = sc.masked_heads;
+        // caption regions for OCR: groups of fixed-spot cells, padded, in frame pixels
+        {
+            let cells: std::collections::HashSet<(i64, i64)> = sc.static_cells.iter().copied().collect();
+            let mut seen = std::collections::HashSet::new();
+            for &c0 in &sc.static_cells {
+                if !seen.insert(c0) {
+                    continue;
+                }
+                let (mut x0, mut y0, mut x1, mut y1) = (c0.0, c0.1, c0.0, c0.1);
+                let mut stack = vec![c0];
+                while let Some(c) = stack.pop() {
+                    (x0, y0, x1, y1) = (x0.min(c.0), y0.min(c.1), x1.max(c.0), y1.max(c.1));
+                    for dy in -3..=3 {
+                        for dx in -3..=3 {
+                            let n = (c.0 + dx, c.1 + dy);
+                            if cells.contains(&n) && seen.insert(n) {
+                                stack.push(n);
+                            }
+                        }
+                    }
+                }
+                let s = sc.cell * d.factor as f64;
+                let pad = 3.0 * s;
+                let (bx, by) = ((x0 as f64 * s - pad).max(0.0), (y0 as f64 * s - pad).max(0.0));
+                static_boxes.push([bx as u32, by as u32, ((x1 + 1 - x0) as f64 * s + 2.0 * pad) as u32, ((y1 + 1 - y0) as f64 * s + 2.0 * pad) as u32]);
+            }
+        }
         static_heads = sc.static_heads;
         heads = sc.heads;
         detect = Some(d);
@@ -518,6 +655,8 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let mut why = vec![];
         if matches!(f.model, Lens::Rectilinear | Lens::Brown { .. }) {
             why.push(format!("the {} lens rule cannot reach the horizon", f.model.name()));
+        } else if f.model == Lens::Stereographic {
+            why.push("the stereographic rule maps every circle on the sky to a circle in the image, so the star motion fits many pole angles and scales equally well".to_string());
         } else if field < 120.0 {
             why.push(format!("the field across the frame is {field:.0}°, under 120°"));
         }
@@ -614,11 +753,121 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let m = slope::layout_scale(if matches!(cam, Cam::Equirect(_)) { w / 2 } else { w.min(h) });
     let real = slope::real_layout(&src_gray, sw, sh, &src_cam, &sky, m);
     let st = slope::run(&real, &cam, &sky, om, nfr, m);
+    // quality gate: no verdict (and no latitude) from a poor fit, a missing measurement or a control that fails
+    let mut fit_bad: Vec<String> = vec![];
+    if let (Some(t), Some(d)) = (&track, &detect) {
+        let limit = (3.0 * d.side / 2048.0).max(2.0);
+        if t.pairs < 500 {
+            fit_bad.push(format!("only {} star pairs", sep(t.pairs)));
+        }
+        if t.median_px > limit {
+            fit_bad.push(format!("the fit misses by a median of {:.1} px, above {:.1} px", t.median_px, limit));
+        }
+    }
+    if let Some(p) = &photo {
+        if p.median_deg > 5.0 {
+            fit_bad.push(format!("the streak directions miss by a median of {:.1}°, above 5°", p.median_deg));
+        }
+    }
+    if let Some((a, b)) = lat_checks.rule_range {
+        if (b - a).abs() > 10.0 {
+            fit_bad.push(format!("the lens rules give poles {:.0}° apart", (b - a).abs()));
+        }
+    }
+    if let Cam::Fisheye(f) = cam {
+        let (px, py, _) = f.pix(sky.pole);
+        let edge = 0.05 * w.min(h) as f64;
+        if circle_full.is_none() && (px < edge || py < edge || px > w as f64 - edge || py > h as f64 - edge) {
+            fit_bad.push("the pole lies at the edge of the frame and no image circle was found".to_string());
+        }
+    }
+    let mut no_verdict = vec![];
+    if !fit_bad.is_empty() {
+        no_verdict.push(format!("the fit is not good enough ({})", fit_bad.join("; ")));
+        lat_checks.not_measurable = Some(format!("the fit is not good enough ({})", fit_bad.join("; ")));
+    }
+    if st.real.n == 0 || !st.real.median.is_finite() {
+        no_verdict.push("the slope of the real trails could not be measured".to_string());
+    }
+    if st.fixed.n < 1000 || st.fixed.median > 0.02 {
+        no_verdict.push(format!("the fixed-sky control is not usable (slope {:.4}, {} pixels)", st.fixed.median, sep(st.fixed.n)));
+    }
+    if let Some(g) = &gaps {
+        let fixed_ok = g.fixed.first().is_some_and(|r| r.as_ref().is_some_and(|r| r.matched >= 0.5)) && g.fixed.iter().flatten().all(|r| r.median_px < 0.05 * d_side_scale(&detect));
+        if !fixed_ok {
+            no_verdict.push("the fixed-sky control of the rotation test is not near zero or keeps too few stars".to_string());
+        }
+    }
     let (resid_hist, resid_unit) = match (&track, &photo) {
         (Some(t), _) => (histogram(&t.resid, 40, 0.0, 40.0), "px"),
         (_, Some(p)) => (histogram(&p.resid_deg, 40, 0.0, 40.0), "deg"),
         _ => (vec![], ""),
     };
+    let mut metadata = metadata;
+    if let (Some(m), true) = (metadata.as_mut(), o.ocr) {
+        // caption lines: each fixed spot widened to a full-width band, overlapping bands merged
+        // (y0, y1, x0, x1): a band reaches from the frame edge nearest its spots to the far side of the spots
+        let mut bands: Vec<(u32, u32, u32, u32)> = static_boxes.iter().map(|b| (b[1], b[1] + b[3], b[0], b[0] + b[2])).collect();
+        bands.sort();
+        let mut merged: Vec<(u32, u32, u32, u32)> = vec![];
+        for b in bands {
+            match merged.last_mut() {
+                Some(m) if b.0 <= m.1 + 4 => *m = (m.0, m.1.max(b.1), m.2.min(b.2), m.3.max(b.3)),
+                _ => merged.push(b),
+            }
+        }
+        let boxes: Vec<[u32; 4]> = if merged.is_empty() {
+            vec![[0, 0, w as u32, (h as f64 * 0.12) as u32], [0, (h as f64 * 0.88) as u32, w as u32, (h as f64 * 0.12) as u32]]
+        } else {
+            merged
+                .iter()
+                .take(6)
+                .map(|&(y0, y1, x0, x1)| {
+                    let (a, b) = if (x0 as usize) < w - x1 as usize { (0, (x1 + 60).min(w as u32)) } else { (x0.saturating_sub(60), w as u32) };
+                    [a, y0, b - a, (y1 - y0).min(h as u32 / 4)]
+                })
+                .collect()
+        };
+        let u: Vec<usize> = (0..frames.len()).filter(|&i| used[i]).collect();
+        let mut times: Vec<(usize, f64)> = vec![];
+        let mut have = true;
+        for &i in [u.first().copied(), Some(view_frame), u.last().copied()].iter().flatten() {
+            let Ok(img) = load_rgb_m(&frames[i], false) else { continue };
+            match crate::metadata::ocr(&img, &boxes) {
+                None => {
+                    have = false;
+                    break;
+                }
+                Some(r) => {
+                    for (region, text) in r {
+                        for line in text.lines() {
+                            if let Some(t) = crate::metadata::parse_datetime(line) {
+                                times.push((i, t));
+                                break;
+                            }
+                        }
+                        if m.lat.is_none() {
+                            if let Some((la, lo)) = crate::metadata::caption_latlon(&text) {
+                                m.lat = Some((la, format!("caption text (OCR), {region}")));
+                                m.lon = lo.map(|v| (v, format!("caption text (OCR), {region}")));
+                            }
+                        }
+                        m.ocr.push((format!("frame {}, {region}", i + 1), text));
+                    }
+                }
+            }
+        }
+        if !have {
+            m.add_note("OCR: the tesseract command is not installed; caption text not read");
+        }
+        times.sort_by_key(|t| t.0);
+        times.dedup_by_key(|t| t.0);
+        if let (Some(a), Some(b)) = (times.first(), times.last()) {
+            if b.0 > a.0 && m.interval_s.is_none() && b.1 > a.1 {
+                m.interval_s = Some(((b.1 - a.1) / (b.0 - a.0) as f64, format!("caption times (OCR) of frames {} and {}", a.0 + 1, b.0 + 1)));
+            }
+        }
+    }
     progress("done", 1.0);
     Ok(Analysis {
         input: input.display().to_string(),
@@ -674,6 +923,10 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         center_on_circle: o.center_on_circle,
         lat: lat_checks,
         mirrored: o.mirrored,
+        no_verdict,
+        mode: if o.with_checks { "with_checks" } else { "footage_only" },
+        metadata,
+        lens_check,
     })
 }
 
@@ -754,6 +1007,9 @@ impl Analysis {
             "rotation_test": self.gaps,
             "latitude_from_stars": self.lat_est,
             "latitude_given": self.lat_given,
+            "mode": self.mode,
+            "metadata": self.metadata,
+            "lens_check": self.lens_check,
             "trails": self.trails,
             "image_circle": self.circle,
             "heads_outside_circle": self.outside_heads,
@@ -873,4 +1129,9 @@ pub fn parse_range(t: &str) -> Result<Option<(usize, usize)>, String> {
         return Err(format!("frames '{t}': first..last with 1 <= first <= last"));
     }
     Ok(Some((a, b)))
+}
+
+/// Detection-grid size over 1024 px (pixel limits scale with it).
+fn d_side_scale(d: &Option<Detect>) -> f64 {
+    d.map_or(1.0, |d| (d.side / 1024.0).max(1.0))
 }

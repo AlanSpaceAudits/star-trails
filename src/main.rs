@@ -14,6 +14,8 @@ Usage:
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                             [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
+                            [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
+                             [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata]]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
   --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
@@ -33,6 +35,9 @@ Usage:
   --interval: seconds between frames; holds the turn per frame at 360 deg x interval / 86,164.1 s.
   --details: also print the technical extras of each section.
   --mirrored: the footage is mirrored left to right; flip every frame first.
+  --footage-only (default): nothing but the pixels is used. --with-checks: also read what the files say (EXIF, video
+  tags, FITS headers, file-name times, --ocr for the caption) and check the lens against a database; these are shown
+  as separate checks next to the footage result.
   --video: also write playback videos of the three views with the circles (needs ffmpeg).";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
@@ -50,6 +55,7 @@ fn cli(a: &[String]) -> Result<(), String> {
         "analyze" => {
             let mut o = Opts::default();
             let (mut input, mut out, mut details, mut video) = (None, None, false, false);
+            let mut footage_only_given = false;
             let mut it = a[1..].iter();
             while let Some(x) = it.next() {
                 if x == "--details" {
@@ -58,6 +64,16 @@ fn cli(a: &[String]) -> Result<(), String> {
                     video = true;
                 } else if x == "--mirrored" {
                     o.mirrored = true;
+                } else if x == "--with-checks" {
+                    o.with_checks = true;
+                } else if x == "--footage-only" {
+                    footage_only_given = true;
+                } else if x == "--ocr" {
+                    o.ocr = true;
+                } else if x == "--lens-from-db" {
+                    o.lens_from_db = true;
+                } else if x == "--interval-from-metadata" {
+                    o.interval_from_metadata = true;
                 } else if let Some(k) = x.strip_prefix("--") {
                     let (k, v) = match k.split_once('=') {
                         Some((k, v)) => (k.to_string(), v.to_string()),
@@ -83,6 +99,11 @@ fn cli(a: &[String]) -> Result<(), String> {
                         "dec-top" => o.dec_top = Some(num(&v)?),
                         "mask" => o.masks.extend(star_trails::pipeline::parse_masks(&v)?),
                         "frames" => o.frames = star_trails::pipeline::parse_range(&v)?,
+                        "lensfun" => o.lensfun = Some(PathBuf::from(v)),
+                        "allsky-table" => o.allsky_csv = Some(PathBuf::from(v)),
+                        "camera" => o.camera = Some(v),
+                        "lens-name" => o.lens_name = Some(v),
+                        "focal" => o.focal = Some(num(&v)?),
                         "center-from" | "centre-from" => {
                             o.center_on_circle = match v.as_str() {
                                 "circle" => true,
@@ -100,6 +121,10 @@ fn cli(a: &[String]) -> Result<(), String> {
                 }
             }
             let input = input.ok_or(format!("give an input\n\n{USAGE}"))?;
+            if footage_only_given && o.with_checks {
+                return Err("--footage-only and --with-checks: give one of them".into());
+            }
+            o.validate()?;
             let out = out.unwrap_or_else(|| default_out(&input));
             let t0 = std::time::Instant::now();
             let r = analyze(&input, &o, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))?;

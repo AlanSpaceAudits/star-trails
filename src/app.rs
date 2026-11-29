@@ -72,6 +72,14 @@ struct App {
     interval: String,
     center_on_circle: bool,
     mirrored: bool,
+    footage_only: bool,
+    ocr: bool,
+    lensfun: String,
+    camera: String,
+    lens_name: String,
+    focal: String,
+    lens_from_db: bool,
+    interval_from_metadata: bool,
     lat: String,
     size: String,
     step: String,
@@ -106,6 +114,14 @@ impl Default for App {
             interval: String::new(),
             center_on_circle: false,
             mirrored: false,
+            footage_only: true,
+            ocr: false,
+            lensfun: String::new(),
+            camera: String::new(),
+            lens_name: String::new(),
+            focal: String::new(),
+            lens_from_db: false,
+            interval_from_metadata: false,
             lat: String::new(),
             size: "3200x1600".into(),
             step: String::new(),
@@ -184,6 +200,15 @@ impl App {
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
             center_on_circle: self.center_on_circle,
             mirrored: self.mirrored,
+            with_checks: !self.footage_only,
+            ocr: !self.footage_only && self.ocr,
+            lensfun: (!self.footage_only && !self.lensfun.trim().is_empty()).then(|| PathBuf::from(self.lensfun.trim())),
+            allsky_csv: None,
+            camera: (!self.footage_only && !self.camera.trim().is_empty()).then(|| self.camera.trim().to_string()),
+            lens_name: (!self.footage_only && !self.lens_name.trim().is_empty()).then(|| self.lens_name.trim().to_string()),
+            focal: if self.footage_only { None } else { num(&self.focal, "focal length")? },
+            lens_from_db: !self.footage_only && self.lens_from_db,
+            interval_from_metadata: !self.footage_only && self.interval_from_metadata,
             interval: num(&self.interval, "interval")?.filter(|x| *x > 0.0),
             credit: self.credit.clone(),
         })
@@ -300,6 +325,26 @@ impl App {
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         ui.heading("Star Trails");
+        ui.checkbox(&mut self.footage_only, RichText::new("Footage only (no outside sources)").strong());
+        if !self.footage_only {
+            egui::CollapsingHeader::new("Independent checks").default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut self.ocr, "read the burned-in caption (OCR, needs tesseract)");
+                ui.checkbox(&mut self.interval_from_metadata, "hold the turn to the frame times in the files");
+                ui.checkbox(&mut self.lens_from_db, "also fit with the lens held to the database");
+                egui::Grid::new("checks").num_columns(2).show(ui, |ui| {
+                    for (l, v, hnt) in [
+                        ("lensfun folder", &mut self.lensfun, "folder of lensfun XML files"),
+                        ("Camera", &mut self.camera, "make and model; blank: from the files"),
+                        ("Lens name", &mut self.lens_name, "blank: from the files"),
+                        ("Focal (mm)", &mut self.focal, "blank: from the files"),
+                    ] {
+                        let r = ui.label(l);
+                        ui.add(egui::TextEdit::singleline(v).hint_text(hnt).desired_width(220.0)).labelled_by(r.id);
+                        ui.end_row();
+                    }
+                });
+            });
+        }
         ui.label(RichText::new("Footage: a folder of frames, one image, or a video. Drop it on the window or pick it.").color(GREY));
         ui.add_space(6.0);
         let field = |ui: &mut egui::Ui, l: &str, v: &mut String, hint: &str| {
@@ -477,6 +522,8 @@ impl App {
             area = area.vertical_scroll_offset(y);
         }
         area.show(ui, |ui| {
+            let b = star_trails::results::badge(a);
+            ui.label(RichText::new(b.0).strong().size(16.0).color(col(b.1)));
             ui.horizontal_wrapped(|ui| {
                 for (l, s) in LEGEND {
                     ui.label(RichText::new("■").monospace().color(col(s)));
