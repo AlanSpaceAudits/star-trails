@@ -271,7 +271,7 @@ mod tests {
 
     fn eso_sky() -> (Cam, Sky) {
         let cam = Cam::Fisheye(Fisheye { cx: 538.958933833566, cy: 524.2181385013639, k: 343.3106261343704, model: crate::camera::Lens::Equidistant });
-        let sky = Sky::new(&cam, axis(-2.14964655943821, 7.229223428599379), Some(-0.010281490320070029), Some(-29.26), 512.0 / 343.3106261343704);
+        let sky = Sky::new(&cam, axis(-2.14964655943821, 7.229223428599379), Some(-0.010281490320070029), Some(-29.26), None, 512.0 / 343.3106261343704);
         (cam, sky)
     }
 
@@ -287,7 +287,7 @@ mod tests {
     #[test]
     fn slope_on_equirect_sky() {
         let cam = Cam::Equirect(Equirect { w: 2048, h: 1024 });
-        let sky = Sky::new(&cam, axis(0.9, 1.0), Some(0.01), None, PI);
+        let sky = Sky::new(&cam, axis(0.9, 1.0), Some(0.01), None, None, PI);
         let t = run(&GrayF::new(1600, 800), &cam, &sky, 0.002, 230, 1);
         assert!(t.fixed.median < 0.01 && (t.drift.median - 0.25).abs() < 0.02, "{} {}", t.fixed.median, t.drift.median);
     }

@@ -13,7 +13,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored] [--pole north|south]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                              [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
@@ -36,6 +36,7 @@ Usage:
   --height: camera height above a sea or flat-plain horizon in metres (horizon dip 1.76 arcmin x sqrt(h)).
   --details: also print the technical extras of each section.
   --mirrored: the footage is mirrored left to right; flip every frame first.
+  --pole north|south: one photo: which celestial pole is in view (a photo has no sense of rotation; --lat never names it).
   --footage-only (default): nothing but the pixels is used. --with-checks: also read what the files say (EXIF, video
   tags, FITS headers, file-name times, --ocr for the caption) and check the lens against a database; these are shown
   as separate checks next to the footage result.
@@ -88,6 +89,13 @@ fn cli(a: &[String]) -> Result<(), String> {
                     match k.as_str() {
                         "kind" => o.kind = Some(v.parse::<Kind>()?),
                         "lat" => o.lat = Some(num(&v)?),
+                        "pole" => {
+                            o.pole = match v.to_ascii_lowercase().as_str() {
+                                "south" => Some(true),
+                                "north" => Some(false),
+                                _ => return Err("--pole: north or south".into()),
+                            }
+                        }
                         "out" => out = Some(PathBuf::from(v)),
                         "size" => {
                             let (w, h) = parse_pair(&v.to_ascii_lowercase(), 'x', "--size")?;

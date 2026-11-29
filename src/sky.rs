@@ -32,19 +32,20 @@ pub struct Sky {
 
 impl Sky {
     /// `s` the fitted axis, `turn` the fitted turn (its sign gives which pole is which; None for a photo),
-    /// `lat` the user latitude (fisheye zenith), `lim` the edge of the covered sky.
-    pub fn new(cam: &Cam, s: V3, turn: Option<f64>, lat: Option<f64>, lim: f64) -> Sky {
+    /// `lat` the user latitude (fisheye zenith), `stated` the pole the user names (true: south), `lim` the edge of the
+    /// covered sky. The pole is named from the sense of rotation or from `stated`, never from the sign of `lat`.
+    pub fn new(cam: &Cam, s: V3, turn: Option<f64>, lat: Option<f64>, stated: Option<bool>, lim: f64) -> Sky {
         let o = [0.0, 0.0, 1.0];
         let pole = if s[2] >= 0.0 { s } else { scale(s, -1.0) };
         // The sky turns about the axis that points to the south celestial pole by a positive angle (right-handed frame).
-        let south = turn.map(|a| dot(scale(s, a.signum()), pole) > 0.0).or(lat.map(|l| l < 0.0));
+        let south = turn.map(|a| dot(scale(s, a.signum()), pole) > 0.0).or(stated);
         let equirect = cam.level();
         let (zenith, zenith_from, lat_deg, lat_measured) = if equirect {
             let alt = pole[2].clamp(-1.0, 1.0).asin().to_degrees();
             let l = match south {
                 Some(true) => Some(-alt),
                 Some(false) => Some(alt),
-                None => lat.map(|l| l.signum() * alt),
+                None => None,
             };
             (o, "the up direction of the 360 frame".to_string(), l.or(Some(alt)), true)
         } else if let Some(l) = lat {
@@ -235,7 +236,7 @@ mod tests {
     fn layouts_are_consistent() {
         let cam = Cam::Fisheye(Fisheye { cx: 538.96, cy: 524.22, k: 343.31, model: crate::camera::Lens::Equidistant });
         let s = axis(-2.14964655943821, 7.229223428599379);
-        let sky = Sky::new(&cam, s, Some(-0.0103), Some(-29.26), 512.0 / 343.31);
+        let sky = Sky::new(&cam, s, Some(-0.0103), Some(-29.26), None, 512.0 / 343.31);
         assert_eq!(sky.south, Some(true));
         assert_eq!(sky.dec_top, 60.0);
         assert!((sky.pole_alt_deg - 29.26).abs() < 1e-9);
@@ -254,7 +255,7 @@ mod tests {
         // north celestial pole at altitude 35 deg in the direction of azimuth 0
         let ncp = [lat.to_radians().cos(), 0.0, lat.to_radians().sin()];
         // sky turns about the south pole by a positive angle: axis -ncp with a > 0 equals ncp with a < 0
-        let sky = Sky::new(&cam, ncp, Some(-0.01), None, PI);
+        let sky = Sky::new(&cam, ncp, Some(-0.01), None, None, PI);
         assert_eq!(sky.south, Some(false));
         assert!((sky.lat_deg.unwrap() - 35.0).abs() < 1e-9);
         assert!((dot(sky.north, [1.0, 0.0, 0.0]) - 1.0).abs() < 1e-9);

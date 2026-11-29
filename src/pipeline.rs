@@ -68,6 +68,8 @@ pub struct Opts {
     pub frames: Option<(usize, usize)>,
     /// Hold the lens centre on the image circle (true) or fit it, started at the circle (false).
     pub center_on_circle: bool,
+    /// The pole the user names for a photo (true: south). A photo has no sense of rotation.
+    pub pole: Option<bool>,
     /// Seconds between frames: holds the turn per frame at 360 deg x interval / 86,164.1 s.
     pub interval: Option<f64>,
     /// Flip every frame left to right before anything else.
@@ -91,7 +93,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, pole: None, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
     }
 }
 
@@ -322,6 +324,15 @@ fn video_frames(file: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> {
     Err(format!("ffmpeg could not read {}: {last}", file.display()))
 }
 
+/// One image: analysed as a level frame (360 or panorama) or a lens photo. An explicit kind wins over the shape.
+pub fn photo_level(kind: Option<Kind>, w: usize, h: usize) -> bool {
+    match kind {
+        Some(Kind::Photo) => false,
+        Some(Kind::Equirect | Kind::Panorama) => true,
+        _ => is_equirect(w, h),
+    }
+}
+
 fn is_equirect(w: usize, h: usize) -> bool {
     (w as f64 / h as f64 - 2.0).abs() < 0.02
 }
@@ -482,7 +493,10 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         db
     });
     let kind_auto = o.kind.is_none();
+    // an explicit kind always wins over the frame shape; one 360 image is analysed as a photo of a 360 frame
+    let still = single || frames.len() < 2;
     let kind = match o.kind {
+        Some(Kind::Equirect) if still => Kind::Photo,
         Some(k) => k,
         None if single || frames.len() < 2 => Kind::Photo,
         None if is_equirect(w, h) => Kind::Equirect,
@@ -513,7 +527,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let (cam, s, turn) = if matches!(kind, Kind::Photo | Kind::Panorama) {
         progress("photo: fitting the pole to the streak directions", 0.1);
         let (_, _, gray_last) = load_gray_m(&last, o.mirrored)?;
-        let eq = is_equirect(w, h) || kind == Kind::Panorama;
+        let eq = photo_level(o.kind, w, h);
         let (fits, best) = if kind == Kind::Panorama {
             let (f, b, rows) = photo::fit_panorama(&gray_last, w, h, &o.masks)?;
             pano_rules = rows;
@@ -703,7 +717,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
         Cam::Equirect(_) | Cam::Panorama(_) => std::f64::consts::PI,
     };
-    let mut sky = Sky::new(&cam, s, turn, o.lat, lim);
+    let mut sky = Sky::new(&cam, s, turn, o.lat, o.pole, lim);
     if let Some(t) = o.dec_top {
         sky.dec_top = t;
     }
@@ -798,7 +812,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         g.dedup();
         g.retain(|&x| x + 3 < nfr);
         let radius = 40.0 * side / 2048.0;
-        let dsky = Sky::new(&dcam, s, turn, o.lat, lim);
+        let dsky = Sky::new(&dcam, s, turn, o.lat, o.pole, lim);
         let om = pole_turn(q[q.len() - 1], step as f64);
         let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius)).collect() };
         let fixed_h = slope::track_heads(&dcam, &dsky, om, nfr, 0.0);

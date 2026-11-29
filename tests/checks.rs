@@ -177,3 +177,20 @@ fn control_skies_must_behave() {
     // a fixed sky that moves
     assert!(!control_check(&st(0.05, 0.25), Some(&gaps(23.0, 0.6)), 2.0).is_empty());
 }
+
+#[test]
+fn explicit_kind_and_photo_pole() {
+    use star_trails::camera::{axis, Cam, Fisheye, Lens};
+    use star_trails::pipeline::{photo_level, Kind};
+    // an exactly 2:1 image is a 360 frame only when no kind is given
+    assert!(photo_level(None, 6154, 3077));
+    assert!(!photo_level(Some(Kind::Photo), 6154, 3077));
+    assert!(photo_level(Some(Kind::Panorama), 1682, 560));
+    // one photo: the typed latitude never names the pole; only the pole the user states does
+    let cam = Cam::Fisheye(Fisheye { cx: 500.0, cy: 500.0, k: 318.0, model: Lens::Equidistant });
+    let s = axis(1.0, 0.3);
+    for lat in [-30.0, 0.0, 30.0] {
+        assert_eq!(star_trails::sky::Sky::new(&cam, s, None, Some(lat), None, 1.5).south, None);
+    }
+    assert_eq!(star_trails::sky::Sky::new(&cam, s, None, Some(30.0), Some(true), 1.5).south, Some(true));
+}

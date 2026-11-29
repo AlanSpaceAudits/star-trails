@@ -1087,7 +1087,7 @@ mod tests {
         let hs: Vec<_> = frames.windows(2).map(|f| heads(&f[0], &f[1], w, h, &d)).collect();
         let p = pairs(&hs, &d);
         let f = fit(&p, w, h, Model::Equirect(e)).unwrap();
-        let sky = crate::sky::Sky::new(&f.cam, f.s, Some(f.a), None, PI);
+        let sky = crate::sky::Sky::new(&f.cam, f.s, Some(f.a), None, None, PI);
         assert_eq!(sky.south, Some(false));
         assert!(crate::camera::angle(sky.pole, ncp).to_degrees() < 0.5, "pole off by {} deg", crate::camera::angle(sky.pole, ncp).to_degrees());
         assert!((sky.lat_deg.unwrap() - 35.0).abs() < 0.5, "latitude {:?}", sky.lat_deg);
@@ -1140,7 +1140,7 @@ mod tests {
         let hs: Vec<_> = frames.windows(2).map(|f| heads(&f[0], &f[1], w, h, &d)).collect();
         let p = pairs(&hs, &d);
         let f = fit(&p, w, h, Model::Fisheye(Lens::Equidistant)).unwrap();
-        let sky = crate::sky::Sky::new(&f.cam, f.s, Some(f.a), None, 1.45);
+        let sky = crate::sky::Sky::new(&f.cam, f.s, Some(f.a), None, None, 1.45);
         assert_eq!(sky.south, Some(true));
         let boot = bootstrap_axes(&p, Model::Fisheye(Lens::Equidistant), Hold::default(), &f.q, 10, 7);
         let est = crate::sky::LatEstimate::new(f.s, sky.south, &boot, String::new());

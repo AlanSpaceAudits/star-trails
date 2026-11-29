@@ -72,6 +72,7 @@ struct App {
     interval: String,
     center_on_circle: bool,
     mirrored: bool,
+    pole: Option<bool>,
     footage_only: bool,
     identify: bool,
     ocr: bool,
@@ -115,6 +116,7 @@ impl Default for App {
             interval: String::new(),
             center_on_circle: false,
             mirrored: false,
+            pole: None,
             footage_only: true,
             identify: false,
             ocr: false,
@@ -202,6 +204,7 @@ impl App {
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
             center_on_circle: self.center_on_circle,
             mirrored: self.mirrored,
+            pole: self.pole,
             with_checks: !self.footage_only,
             ocr: !self.footage_only && self.ocr,
             lensfun: (!self.footage_only && !self.lensfun.trim().is_empty()).then(|| PathBuf::from(self.lensfun.trim())),
@@ -407,6 +410,19 @@ impl App {
             ui.end_row();
             ui.label("Footage");
             ui.checkbox(&mut self.mirrored, "mirrored (flip left to right)");
+            ui.end_row();
+            ui.label("Photo: pole in view");
+            egui::ComboBox::from_id_salt("pole")
+                .selected_text(match self.pole {
+                    None => "not known",
+                    Some(false) => "north",
+                    Some(true) => "south",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.pole, None, "not known");
+                    ui.selectable_value(&mut self.pole, Some(false), "north");
+                    ui.selectable_value(&mut self.pole, Some(true), "south");
+                });
             ui.end_row();
             field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
             field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");

@@ -478,7 +478,7 @@ mod tests {
         };
         let m = Model::Fisheye(Lens::Equidistant);
         let f = track::fit(&p, w, h, m).unwrap();
-        let sky = Sky::new(&f.cam, f.s, Some(f.a), None, 90f64.to_radians());
+        let sky = Sky::new(&f.cam, f.s, Some(f.a), None, None, None, 90f64.to_radians());
         let est = LatEstimate::new(f.s, sky.south, &[], String::new());
         let mut tp = ends(&f.cam, &sky, w, h, true, est.deg);
         tp.split = split_track(&p, m, &f.q, sky.pole, sky.south);
