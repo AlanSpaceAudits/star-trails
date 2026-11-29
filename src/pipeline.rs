@@ -371,6 +371,66 @@ impl Drop for TempDir {
 
 pub type Progress<'a> = &'a (dyn Fn(&str, f32) + Sync);
 
+/// Altitude and azimuth (from north toward east), degrees, of every pixel of the input frame: the inverse of the fitted
+/// lens and the zenith in use (the horizon zenith when it is good, else the lens axis); NaN outside the covered sky.
+/// A sky map like those of Kapali et al. (2025, Sec. 4) and THEMIS, from the footage alone.
+pub fn altaz_map(a: &Analysis) -> (Vec<f32>, Vec<f32>) {
+    use rayon::prelude::*;
+    let (w, h) = (a.w, a.h);
+    let s = &a.sky;
+    let v: Vec<(f32, f32)> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = ((i % w) as f64, (i / w) as f64);
+            if let Cam::Fisheye(f) = a.cam {
+                if f.theta_at((x - f.cx).hypot(y - f.cy)) > s.lim {
+                    return (f32::NAN, f32::NAN);
+                }
+            }
+            let r = a.cam.ray(x, y);
+            let alt = crate::camera::dot(r, s.zenith).clamp(-1.0, 1.0).asin().to_degrees();
+            let az = crate::camera::dot(r, s.east).atan2(crate::camera::dot(r, s.north)).to_degrees().rem_euclid(360.0);
+            (alt as f32, az as f32)
+        })
+        .collect();
+    (v.iter().map(|p| p.0).collect(), v.iter().map(|p| p.1).collect())
+}
+
+/// A float32 array of h x w in NumPy .npy format (version 1.0, little endian, C order).
+pub fn npy_f32(path: &Path, data: &[f32], h: usize, w: usize) -> Result<(), String> {
+    let mut head = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({h}, {w}), }}");
+    // magic (6) + version (2) + header length (2) + header, padded with spaces to a multiple of 64 and ended by a newline
+    while (10 + head.len() + 1) % 64 != 0 {
+        head.push(' ');
+    }
+    head.push('\n');
+    let mut b: Vec<u8> = b"\x93NUMPY\x01\x00".to_vec();
+    b.extend((head.len() as u16).to_le_bytes());
+    b.extend(head.as_bytes());
+    for v in data {
+        b.extend(v.to_le_bytes());
+    }
+    std::fs::write(path, b).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes NAME_altitude.npy, NAME_azimuth.npy and NAME_altaz.json (the lens and the zenith used).
+pub fn write_altaz(a: &Analysis, dir: &Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let (alt, az) = altaz_map(a);
+    let p1 = dir.join(format!("{}_altitude.npy", a.stem));
+    let p2 = dir.join(format!("{}_azimuth.npy", a.stem));
+    let p3 = dir.join(format!("{}_altaz.json", a.stem));
+    npy_f32(&p1, &alt, a.h, a.w)?;
+    npy_f32(&p2, &az, a.h, a.w)?;
+    let j = serde_json::json!({
+        "width": a.w, "height": a.h, "units": "degrees", "azimuth_from": "north, toward east", "outside_covered_sky": "NaN",
+        "camera": a.cam, "zenith_from": a.sky.zenith_from, "zenith_lens_frame": a.sky.zenith, "north_lens_frame": a.sky.north,
+        "edge_of_covered_sky_deg": a.sky.lim.to_degrees(),
+    });
+    std::fs::write(&p3, serde_json::to_string_pretty(&j).unwrap_or_default()).map_err(|e| e.to_string())?;
+    Ok(vec![p1, p2, p3])
+}
+
 /// The lens of an earlier run: `camera` of its results JSON (full-frame pixels).
 pub fn lens_from_json(p: &Path) -> Result<Fisheye, String> {
     let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| format!("--lens-from {}: {e}", p.display()))?).map_err(|e| format!("--lens-from {}: {e}", p.display()))?;

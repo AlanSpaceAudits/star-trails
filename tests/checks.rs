@@ -227,3 +227,20 @@ fn lens_from_results_json() {
     assert_eq!(star_trails::pipeline::lens_from_json(&p).unwrap().model.name(), "equisolid");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn npy_header_is_valid() {
+    let dir = std::env::temp_dir().join(format!("st_npy_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("a.npy");
+    star_trails::pipeline::npy_f32(&p, &[1.0, 2.0, f32::NAN, 4.0, 5.0, 6.0], 2, 3).unwrap();
+    let b = std::fs::read(&p).unwrap();
+    assert_eq!(&b[..8], b"\x93NUMPY\x01\x00");
+    let hl = u16::from_le_bytes([b[8], b[9]]) as usize;
+    assert_eq!((10 + hl) % 64, 0);
+    let head = std::str::from_utf8(&b[10..10 + hl]).unwrap();
+    assert!(head.contains("'shape': (2, 3)") && head.ends_with('\n'));
+    assert_eq!(b.len(), 10 + hl + 24);
+    assert_eq!(f32::from_le_bytes(b[10 + hl + 4..10 + hl + 8].try_into().unwrap()), 2.0);
+    std::fs::remove_dir_all(&dir).ok();
+}

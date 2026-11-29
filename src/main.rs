@@ -15,7 +15,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--pole north|south] [--batch] [--sphere-video] [--lens-from RESULTS.json]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--pole north|south] [--batch] [--sphere-video] [--altaz-map] [--lens-from RESULTS.json]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                              [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
@@ -40,6 +40,8 @@ Usage:
   --mirrored: the footage is mirrored left to right; flip every frame first.
   --sphere-video: also write NAME_sky_sphere.mp4: the trail stack painted on a sphere about the observer, a slow
      look-around from the inside (20 s), then the sphere from the outside (4 s), with the axis and the circles.
+  --altaz-map: also write NAME_altitude.npy and NAME_azimuth.npy (float32, one value per input pixel, degrees, azimuth
+     from north toward east, NaN outside the covered sky) and NAME_altaz.json with the lens and the zenith used.
   --lens-from RESULTS.json: hold the lens (centre, scale, rule and its parameters) of an earlier run of the same camera;
      only the pole and the turn are fitted, and the latitude of the free lens fit is shown next to it.
   --batch: INPUT is a folder of videos, one per night, of one camera: each night is analysed (outputs in OUT/NAME),
@@ -85,6 +87,7 @@ fn cli(a: &[String]) -> Result<(), String> {
             let (mut input, mut out, mut details, mut video) = (None, None, false, false);
             let mut batch = false;
             let mut sphere_video = false;
+            let mut altaz = false;
             let mut footage_only_given = false;
             let (mut soft_mount, mut from_mount, mut ground, mut mount_width) = (false, false, vec![], 1280usize);
             let mut it = a[1..].iter();
@@ -93,6 +96,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                     details = true;
                 } else if x == "--identify" {
                     o.identify = true;
+                } else if x == "--altaz-map" {
+                    altaz = true;
                 } else if x == "--sphere-video" {
                     sphere_video = true;
                 } else if x == "--batch" {
@@ -294,6 +299,11 @@ fn cli(a: &[String]) -> Result<(), String> {
             }
             if video {
                 for p in star_trails::playback::write_videos(&r, &out, 25.0, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))? {
+                    println!("wrote {}", p.display());
+                }
+            }
+            if altaz {
+                for p in star_trails::pipeline::write_altaz(&r, &out)? {
                     println!("wrote {}", p.display());
                 }
             }
