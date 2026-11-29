@@ -15,7 +15,7 @@ Usage:
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                             [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
-                             [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata]]
+                             [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
   --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
@@ -38,6 +38,8 @@ Usage:
   --footage-only (default): nothing but the pixels is used. --with-checks: also read what the files say (EXIF, video
   tags, FITS headers, file-name times, --ocr for the caption) and check the lens against a database; these are shown
   as separate checks next to the footage result.
+  --identify: with --with-checks, check against catalog stars (mirrored or not, which pole, a lens from the star
+              directions) in its own section.
   --video: also write playback videos of the three views with the circles (needs ffmpeg).";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
@@ -60,6 +62,8 @@ fn cli(a: &[String]) -> Result<(), String> {
             while let Some(x) = it.next() {
                 if x == "--details" {
                     details = true;
+                } else if x == "--identify" {
+                    o.identify = true;
                 } else if x == "--video" {
                     video = true;
                 } else if x == "--mirrored" {
@@ -130,6 +134,9 @@ fn cli(a: &[String]) -> Result<(), String> {
             let r = analyze(&input, &o, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))?;
             use std::io::IsTerminal;
             print!("{}", star_trails::results::text(&r, std::io::stdout().is_terminal(), details));
+            if let Some(w) = r.starid.as_ref().and_then(|sid| star_trails::starid::mirror_warning(&r, sid)) {
+                eprintln!("Warning: {w}");
+            }
             for p in r.write(&out)? {
                 println!("wrote {}", p.display());
             }

@@ -73,6 +73,7 @@ struct App {
     center_on_circle: bool,
     mirrored: bool,
     footage_only: bool,
+    identify: bool,
     ocr: bool,
     lensfun: String,
     camera: String,
@@ -115,6 +116,7 @@ impl Default for App {
             center_on_circle: false,
             mirrored: false,
             footage_only: true,
+            identify: false,
             ocr: false,
             lensfun: String::new(),
             camera: String::new(),
@@ -209,8 +211,10 @@ impl App {
             focal: if self.footage_only { None } else { num(&self.focal, "focal length")? },
             lens_from_db: !self.footage_only && self.lens_from_db,
             interval_from_metadata: !self.footage_only && self.interval_from_metadata,
+            identify: !self.footage_only && self.identify,
             interval: num(&self.interval, "interval")?.filter(|x| *x > 0.0),
             credit: self.credit.clone(),
+            ..Opts::default()
         })
     }
 
@@ -328,6 +332,7 @@ impl App {
         ui.checkbox(&mut self.footage_only, RichText::new("Footage only (no outside sources)").strong());
         if !self.footage_only {
             egui::CollapsingHeader::new("Independent checks").default_open(true).show(ui, |ui| {
+                ui.checkbox(&mut self.identify, "check against catalog stars");
                 ui.checkbox(&mut self.ocr, "read the burned-in caption (OCR, needs tesseract)");
                 ui.checkbox(&mut self.interval_from_metadata, "hold the turn to the frame times in the files");
                 ui.checkbox(&mut self.lens_from_db, "also fit with the lens held to the database");
