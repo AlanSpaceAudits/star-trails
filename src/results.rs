@@ -540,6 +540,15 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
                 ],
             ));
         }
+        if let Some(fc) = &lc.frame_centre {
+            lr.push((
+                "Centre held at the frame centre".into(),
+                vec![
+                    d(lat_text(fc.lat_deg * if e.deg < 0.0 { -1.0 } else { 1.0 }, e.sign_known, 2)),
+                    t(format!(" with a miss of {} px against {} px with the centre fitted ({} % of the frame away)", num(fc.median_px, 3), num(fc.free_median_px, 3), num(fc.centre_moved_share * 100.0, 0))),
+                ],
+            ));
+        }
         if !lc.trims.is_empty() {
             lr.push(("Refit trim".into(), vec![d(lc.trims.iter().map(|t| format!("{} {}", t.0, lat_text(t.1, e.sign_known, 2))).collect::<Vec<_>>().join(", ")), t(" (default: a limit per ring)")]));
         }

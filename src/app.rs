@@ -564,6 +564,21 @@ impl App {
                     let pos = egui::pos2(r.left() + 4.0, r.top() + fy * r.height() - 2.0);
                     pa.text(pos, egui::Align2::LEFT_BOTTOM, format!("{:.0}°", dd + 90.0), egui::FontId::proportional(12.0), Color32::from_rgb(255, 184, 28));
                 }
+                // the 10° steps of the Ring spacing directions: equal segments here
+                let mut rows: Vec<f32> = vec![1.0];
+                rows.extend(a.sky.circle_decs().into_iter().map(|dd| ((a.sky.dec_top - dd) / (a.sky.dec_top + 90.0)) as f32));
+                for k in 0..8 {
+                    let fx = (((k as f64 * 45.0).to_radians() + std::f64::consts::PI) / std::f64::consts::TAU) as f32;
+                    let x = r.left() + fx * r.width();
+                    for (n, w2) in rows.windows(2).enumerate() {
+                        let col = if n % 2 == 0 { Color32::from_rgb(110, 210, 230) } else { Color32::from_rgb(40, 110, 255) };
+                        let (y0, y1) = (r.top() + w2[0] * r.height(), r.top() + w2[1] * r.height());
+                        pa.line_segment([egui::pos2(x, y0), egui::pos2(x, y1)], egui::Stroke::new(2.0, col));
+                        for y in [y0, y1] {
+                            pa.line_segment([egui::pos2(x - 4.0, y), egui::pos2(x + 4.0, y)], egui::Stroke::new(1.5, col));
+                        }
+                    }
+                }
             }
         }
         if let (Some(p), true) = (&mut self.play, multi) {

@@ -292,6 +292,8 @@ pub struct LatChecks {
     pub move_warning: Option<String>,
     /// Latitude of the free lens fit when a lens is held from a file (--lens-from).
     pub free_lens: Option<f64>,
+    /// A normal lens without an image circle: the fit again with the centre held at the frame centre.
+    pub frame_centre: Option<FrameCentreFit>,
     /// Pole from one small circle per track (tracks of at least 7.5 deg of turn), median of the centres.
     pub track_poles: Option<crate::tracks::TrackPoles>,
     /// Set when a soft gate (field, method spread, resampling) was outweighed by the per-track pole agreeing: the reasons.
@@ -675,6 +677,20 @@ pub fn track_pole_releases(why: &[String], tp: Option<&crate::tracks::TrackPoles
     let soft = |w: &String| w.starts_with("the field across the frame") || w.starts_with("the lens rules, the centre held") || w.starts_with("the resampled pairs");
     let agrees = tp.is_some_and(|t| t.tracks >= 40 && t.offset_deg <= 0.6 && t.mad_deg <= 3.0);
     agrees && !why.is_empty() && why.iter().all(soft) && method_spread <= 5.0 && sd <= 1.5 && field.abs() >= 60.0 && edge_tilt.is_some_and(|a| a <= 5.0)
+}
+
+/// The fit of a normal lens with its centre held at the frame centre, next to the free fit.
+#[derive(Clone, Debug, Serialize)]
+pub struct FrameCentreFit {
+    pub lat_deg: f64,
+    pub median_px: f64,
+    pub free_median_px: f64,
+    /// How far the free centre lies from the frame centre (share of the longer side) and the relative change of the scale.
+    pub centre_moved_share: f64,
+    pub scale_change: f64,
+    /// The held fit misses within 5 % of the free one while the centre moves over 10 % and the scale over 10 %:
+    /// the footage does not fix the lens.
+    pub loose: bool,
 }
 
 /// One night of a `--batch` run: latitude (None when not measurable), stated ±, why not measurable, and the fit:
@@ -1208,6 +1224,27 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                 lat_checks.rule_range = Some((lr.iter().cloned().fold(f64::INFINITY, f64::min), lr.iter().cloned().fold(f64::NEG_INFINITY, f64::max)));
             }
             let chosen = Model::Fisheye(fits[best].model);
+            // a normal lens with no image circle: centre, scale and pole can trade off; fit again with the centre held at
+            // the frame centre and compare
+            if circ.is_none() && matches!(fits[best].model, Lens::Rectilinear | Lens::Brown { .. }) && hold.center.is_none() {
+                let fc = (dw as f64 / 2.0, dh as f64 / 2.0);
+                if let Ok(f2) = track::fit_circle(&pr, dw, dh, chosen, None, track::Hold { center: Some(fc), ..hold }) {
+                    let fb = &fits[best].fit;
+                    if let (Cam::Fisheye(a1), Cam::Fisheye(a2)) = (fb.cam, f2.cam) {
+                        let moved = (a1.cx - fc.0).hypot(a1.cy - fc.1) / dw.max(dh) as f64;
+                        let dk = (a1.k / a2.k - 1.0).abs();
+                        let loose = f2.median_px <= 1.05 * fb.median_px && moved > 0.10 && dk > 0.10;
+                        lat_checks.frame_centre = Some(FrameCentreFit {
+                            lat_deg: lat_of(&f2),
+                            median_px: f2.median_px,
+                            free_median_px: fb.median_px,
+                            centre_moved_share: moved,
+                            scale_change: dk,
+                            loose,
+                        });
+                    }
+                }
+            }
             if let Some(c) = circ {
                 let other = track::Hold { center: if o.center_on_circle { None } else { Some((c.0, c.1)) }, ..hold };
                 if let Ok(f2) = track::fit_circle(&pr, dw, dh, chosen, circ, other) {
@@ -1560,6 +1597,14 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             let hint = if lat_checks.center_held.is_some() && !o.center_on_circle { " (with --center-from circle the lens centre is held on the image circle)" } else { "" };
             why.push(format!("the lens rules, the centre held or fitted and the trim choices give latitudes {method_spread:.1}° apart, over 2°{hint}"));
         }
+        if let Some(fcf) = lat_checks.frame_centre.as_ref().filter(|f| f.loose) {
+            why.push(format!(
+                "the lens scale and centre are not fixed by this footage (with the centre held at the frame centre the fit misses {:.3} px against {:.3} px, the scale changes by {:.0} %)",
+                fcf.median_px,
+                fcf.free_median_px,
+                fcf.scale_change * 100.0
+            ));
+        }
         if let Some(j) = lat_checks.move_warning.as_ref().and(lat_checks.window_jump_px) {
             why.push(format!("the pole moves by up to {j:.1} px between the thirds of the clip: the camera moved"));
         }
@@ -1687,6 +1732,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         sky::circles_pano(&mut pano_circles, &sky);
         sky::circles_cel(&mut cel_circles, &sky);
     }
+    crate::rings::draw_layout(&mut cel_circles, &sky);
     if let Some(hz) = &horizon {
         crate::horizon::draw_input(&mut input_circles, &cam, lim, hz);
         crate::horizon::draw_pano(&mut pano_circles, &sky, hz);

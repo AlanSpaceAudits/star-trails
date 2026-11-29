@@ -1,6 +1,6 @@
 //! Sky sphere: every footage pixel painted at its direction on a unit sphere about the observer (the inverse of the
 //! fitted lens: pixel -> angle from the lens axis by the lens rule -> unit vector), seen from the inside through a
-//! pinhole camera that looks around, or from the outside. Overlays: the rotation axis, circles of fixed declination,
+//! dome (equidistant fisheye about the look direction) or a pinhole camera that looks around, or from the outside. Overlays: the rotation axis, circles of fixed declination,
 //! the celestial equator and the horizon.
 
 use crate::camera::{add, cross, dot, normalize, rotate, scale, Cam, V3};
@@ -10,18 +10,26 @@ use rayon::prelude::*;
 
 /// Where the viewer looks: azimuth from north toward east and altitude above the horizon (radians), the field of view
 /// across the width (radians); `outside`: the sphere seen from outside, from 3 radii away in that direction, looking
-/// at its centre.
+/// at its centre; `dome`: the inside view as an equidistant fisheye (angle from the look direction in proportion to
+/// the distance from the middle), so the patch and the circles bend with the sphere; else a pinhole camera.
 #[derive(Clone, Copy, Debug)]
 pub struct Look {
     pub az: f64,
     pub alt: f64,
     pub fov: f64,
     pub outside: bool,
+    pub dome: bool,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { az: 0.0, alt: 30f64.to_radians(), fov: 90f64.to_radians(), outside: false }
+        Look { az: 0.0, alt: 30f64.to_radians(), fov: 90f64.to_radians(), outside: false, dome: true }
+    }
+}
+
+impl Look {
+    fn dome_view(&self) -> bool {
+        self.dome && !self.outside
     }
 }
 
@@ -52,6 +60,16 @@ const DIST: f64 = 3.0;
 /// Direction on the sphere seen through display pixel (x, y), or None (outside view: the ray misses the sphere).
 pub fn ray(sky: &Sky, l: &Look, w: usize, h: usize, x: f64, y: f64) -> Option<V3> {
     let (f, r, u) = basis(sky, l);
+    if l.dome_view() {
+        let fl = (w as f64 / 2.0) / (l.fov / 2.0);
+        let (dx, dy) = ((x + 0.5 - w as f64 / 2.0) / fl, (h as f64 / 2.0 - y - 0.5) / fl);
+        let t = dx.hypot(dy);
+        if t > std::f64::consts::PI {
+            return None;
+        }
+        let s = if t > 1e-12 { t.sin() / t } else { 1.0 };
+        return Some(normalize(add(scale(f, t.cos()), add(scale(r, dx * s), scale(u, dy * s)))));
+    }
     let fl = (w as f64 / 2.0) / (l.fov / 2.0).tan();
     let (dx, dy) = ((x + 0.5 - w as f64 / 2.0) / fl, (h as f64 / 2.0 - y - 0.5) / fl);
     let d = normalize(add(f, add(scale(r, dx), scale(u, dy))));
@@ -69,6 +87,18 @@ pub fn ray(sky: &Sky, l: &Look, w: usize, h: usize, x: f64, y: f64) -> Option<V3
 /// Display position of a direction (or a point inside the sphere, outside view), and whether it faces the viewer.
 pub fn project(sky: &Sky, l: &Look, w: usize, h: usize, v: V3) -> Option<(f32, f32, bool)> {
     let (f, r, u) = basis(sky, l);
+    if l.dome_view() {
+        let fl = (w as f64 / 2.0) / (l.fov / 2.0);
+        let t = dot(v, f).clamp(-1.0, 1.0).acos();
+        // stop short of the point behind the viewer, where the dome wraps round, and of what lies off the display
+        if t > (0.97 * std::f64::consts::PI).min(l.fov / 2.0 * (w as f64).hypot(h as f64) / w as f64 * 1.1) {
+            return None;
+        }
+        let (a, b) = (dot(v, r), dot(v, u));
+        let n = a.hypot(b);
+        let (a, b) = if n > 1e-12 { (a / n, b / n) } else { (0.0, 0.0) };
+        return Some(((w as f64 / 2.0 + fl * t * a) as f32, (h as f64 / 2.0 - fl * t * b) as f32, true));
+    }
     let fl = (w as f64 / 2.0) / (l.fov / 2.0).tan();
     let (rel, front) = if l.outside {
         let p = scale(f, -DIST);
@@ -238,10 +268,10 @@ pub fn write_video(a: &crate::pipeline::Analysis, path: &std::path::Path, progre
         .map(|i| {
             if i < n_in {
                 let t = i as f64 / n_in as f64;
-                Look { az: t * std::f64::consts::TAU, alt: (45.0 - 25.0 * (t * std::f64::consts::TAU * 2.0).cos()).to_radians(), fov: 90f64.to_radians(), outside: false }
+                Look { az: t * std::f64::consts::TAU, alt: (45.0 - 25.0 * (t * std::f64::consts::TAU * 2.0).cos()).to_radians(), fov: 90f64.to_radians(), outside: false, dome: true }
             } else {
                 let t = (i - n_in) as f64 / n_out as f64;
-                Look { az: std::f64::consts::TAU * (1.0 + 0.25 * t), alt: 65f64.to_radians(), fov: 50f64.to_radians(), outside: true }
+                Look { az: std::f64::consts::TAU * (1.0 + 0.25 * t), alt: 65f64.to_radians(), fov: 50f64.to_radians(), outside: true, dome: true }
             }
         })
         .collect();
@@ -273,8 +303,8 @@ mod tests {
         let cam = Cam::Fisheye(Fisheye { cx: 500.0, cy: 500.0, k: 318.3, model: Lens::Equidistant });
         let s = normalize([0.5, 0.0, 0.8]);
         let sky = Sky::new(&cam, s, Some(0.01), None, None, 1.6);
-        for outside in [false, true] {
-            let l = Look { az: 0.7, alt: 0.4, fov: 1.4, outside };
+        for (outside, dome) in [(false, false), (false, true), (true, false)] {
+            let l = Look { az: 0.7, alt: 0.4, fov: 1.4, outside, dome };
             let (w, h) = (640, 360);
             for (x, y) in [(10.0, 20.0), (320.0, 180.0), (600.0, 300.0)] {
                 if let Some(v) = ray(&sky, &l, w, h, x, y) {
@@ -284,7 +314,7 @@ mod tests {
             }
         }
         // straight ahead from inside is the look direction
-        let l = Look { az: 0.0, alt: 90f64.to_radians() - 1e-6, fov: 1.0, outside: false };
+        let l = Look { az: 0.0, alt: 90f64.to_radians() - 1e-6, fov: 1.0, outside: false, dome: true };
         let v = ray(&sky, &l, 101, 101, 50.0, 50.0).unwrap();
         assert!(angle(v, sky.zenith) < 1e-3);
     }
@@ -305,7 +335,7 @@ mod tests {
         let v = cam.ray(px as f64, py as f64);
         let az = dot(v, sky.east).atan2(dot(v, sky.north));
         let alt = dot(v, sky.zenith).asin();
-        let out = render(&Scene { img: &img, cam: c, sky: &sky, mount: None }, &Look { az, alt, fov: 0.2, outside: false }, 41, 41);
+        let out = render(&Scene { img: &img, cam: c, sky: &sky, mount: None }, &Look { az, alt, fov: 0.2, outside: false, dome: false }, 41, 41);
         assert!(out.get_pixel(20, 20)[0] > 200);
         assert!(out.get_pixel(2, 2)[0] < 50);
     }

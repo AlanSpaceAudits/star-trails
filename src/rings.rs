@@ -195,9 +195,46 @@ pub fn draw(img: &mut image::RgbImage, an: &Analysis, rs: &RingSpacing) {
             label(img, x + 4.0, y + 4.0, &format!("{a:.0}°"), s, crate::sky::AMBER);
         }
     }
+    // each 10 deg step along the 8 directions as its own segment: alternating colours, end ticks, the gap at its middle
+    const SEG: [[u8; 3]; 2] = [[110, 210, 230], [40, 110, 255]];
     for d in &rs.directions {
-        for &(_, g, x, y) in &d.gaps {
-            label(img, x * f + 3.0, y * f - 3.0 * s as f64, &format!("{g:.0}px"), s, [110, 210, 230]);
+        let hh = d.hour_deg.to_radians();
+        for (n, &(a0, g, x, y)) in d.gaps.iter().enumerate() {
+            let pts: Vec<Option<(f64, f64)>> = (0..=10)
+                .map(|k| pix(&an.cam, an.sky.cel_v(hh, (a0 + k as f64 - 90.0).to_radians()), an.sky.lim, an.w, an.h).map(|p| (p.0 * f, p.1 * f)))
+                .collect();
+            let col = SEG[n % 2];
+            crate::imgproc::polyline(img, w, h, 3, &pts, &col, 1.6 * lw, w as f64 / 2.0);
+            for e in [pts.first(), pts.last()].into_iter().flatten().flatten() {
+                // a short tick across the segment at each ring
+                let t = 3.0 * lw;
+                crate::imgproc::polyline(img, w, h, 3, &[Some((e.0 - t, e.1 - t)), Some((e.0 + t, e.1 + t))], &col, lw, f64::INFINITY);
+            }
+            label(img, x * f + 3.0, y * f - 3.0 * s as f64, &format!("{g:.0}px"), s, col);
+        }
+    }
+}
+
+/// The same 10 deg steps in the declination layout: straight segments of equal length at the 8 hour angles of the
+/// Ring spacing directions, alternating colours, labelled 10°.
+pub fn draw_layout(img: &mut image::RgbImage, sky: &crate::sky::Sky) {
+    const SEG: [[u8; 3]; 2] = [[110, 210, 230], [40, 110, 255]];
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let lw = (w as f64 / 900.0).max(1.5);
+    let s = ((w as f64 / 1200.0).round() as u32).max(1);
+    let rows: Vec<f64> = sky.circle_decs().into_iter().map(|d| sky.cel_row(d, h)).collect();
+    // the pole row (dec -90) closes the first step
+    let mut rows_all = vec![sky.cel_row(-90.0, h)];
+    rows_all.extend(rows);
+    for k in 0..8 {
+        let x = ((k as f64 * 45.0).to_radians() + std::f64::consts::PI) / std::f64::consts::TAU * w as f64;
+        for (n, pr) in rows_all.windows(2).enumerate() {
+            let col = SEG[n % 2];
+            crate::imgproc::polyline(img, w, h, 3, &[Some((x, pr[0])), Some((x, pr[1]))], &col, 1.6 * lw, f64::INFINITY);
+            for y in [pr[0], pr[1]] {
+                crate::imgproc::polyline(img, w, h, 3, &[Some((x - 3.0 * lw, y)), Some((x + 3.0 * lw, y))], &col, lw, f64::INFINITY);
+            }
+            label(img, x + 4.0, (pr[0] + pr[1]) / 2.0 - 2.5 * s as f64, "10°", s, col);
         }
     }
 }

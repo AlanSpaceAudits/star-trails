@@ -33,10 +33,18 @@ impl Default for SphereTab {
 const GREY: Color32 = Color32::from_gray(150);
 
 impl SphereTab {
+    fn max_fov(&self) -> f64 {
+        if self.look.dome && !self.look.outside { 360f64.to_radians() } else { 150f64.to_radians() }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, a: &Analysis, play: Option<&mut Play>) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.look.outside, false, "inside (observer at the centre)");
             ui.selectable_value(&mut self.look.outside, true, "outside");
+            ui.add_enabled_ui(!self.look.outside, |ui| {
+                ui.selectable_value(&mut self.look.dome, true, "dome").on_hover_text("equidistant fisheye about the look direction: the footage and the circles bend with the sphere, field up to 360°");
+                ui.selectable_value(&mut self.look.dome, false, "camera view").on_hover_text("pinhole camera: straight lines stay straight, field below 180°");
+            });
             ui.separator();
             ui.selectable_value(&mut self.source, Source::Stack, "stacked trails");
             ui.selectable_value(&mut self.source, Source::Playback, "playback");
@@ -44,9 +52,10 @@ impl SphereTab {
             ui.checkbox(&mut self.overlay, "axis, declination circles, equator, horizon");
             ui.add_enabled_ui(self.source == Source::Playback, |ui| ui.checkbox(&mut self.mount, "software mount (stars fixed)"));
             ui.separator();
+            self.look.fov = self.look.fov.min(self.max_fov());
             let mut fov = self.look.fov.to_degrees();
             ui.label("field");
-            if ui.add(egui::Slider::new(&mut fov, 20.0..=150.0).suffix("°")).changed() {
+            if ui.add(egui::Slider::new(&mut fov, 20.0..=self.max_fov().to_degrees()).suffix("°")).changed() {
                 self.look.fov = fov.to_radians();
             }
         });
@@ -87,7 +96,7 @@ impl SphereTab {
             return;
         };
         let _ = DISPLAY_PX;
-        let key = format!("{skey} {w}x{h} {:.4} {:.4} {:.4} {} {:?}", self.look.az, self.look.alt, self.look.fov, self.look.outside, mount.map(|m| m.1));
+        let key = format!("{skey} {w}x{h} {:.4} {:.4} {:.4} {} {} {:?}", self.look.az, self.look.alt, self.look.fov, self.look.outside, self.look.dome, mount.map(|m| m.1));
         if self.key.as_deref() != Some(&key) {
             let out = sphere::render(&Scene { img: &img, cam, sky: &a.sky, mount }, &self.look, w, h);
             let ci = ColorImage::from_rgb([w, h], out.as_raw());
@@ -107,7 +116,7 @@ impl SphereTab {
         if r.hovered() {
             let sc = ui.input(|i| i.smooth_scroll_delta.y);
             if sc != 0.0 {
-                self.look.fov = (self.look.fov * (-sc as f64 / 400.0).exp()).clamp(20f64.to_radians(), 150f64.to_radians());
+                self.look.fov = (self.look.fov * (-sc as f64 / 400.0).exp()).clamp(20f64.to_radians(), self.max_fov());
             }
         }
         let p = ui.painter_at(rect);

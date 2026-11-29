@@ -464,14 +464,41 @@ pub fn measure(gray: &[u8], w: usize, h: usize, fit: &Fit, valid: &(dyn Fn(f64, 
     } else {
         0.0
     };
-    let lat_sd = sd(boots.iter().map(|b| b.0).collect()).hypot(pole_sd);
+    // a short arc of a horizon that need not be level leaves the plane free to rock about the arc: refit with the
+    // edge points raised by a ramp of +1 and -1 deg from one end of the clear arc to the other
+    let terrain_sd = {
+        let e1 = perp(n);
+        let e2 = cross(n, e1);
+        let az = |p: V3| dot(p, e2).atan2(dot(p, e1));
+        let cl: Vec<V3> = pts.iter().zip(&clear).filter(|(_, c)| **c).map(|(p, _)| *p).collect();
+        let m = cl.iter().fold([0.0; 3], |a, p| [a[0] + p[0], a[1] + p[1], a[2] + p[2]]);
+        if cl.len() >= 3 && dot(m, m) > 1e-12 {
+            let mid = az(normalize(m));
+            let rel = |p: V3| (az(p) - mid + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            let half = cl.iter().map(|p| rel(*p).abs()).fold(1e-6, f64::max);
+            let ramp = |sign: f64| -> f64 {
+                let moved: Vec<V3> = pts
+                    .iter()
+                    .map(|p| {
+                        let d = (sign * rel(*p) / half).clamp(-1.0, 1.0).to_radians();
+                        normalize(crate::camera::add(scale(*p, d.cos()), scale(n, d.sin())))
+                    })
+                    .collect();
+                lat_of(fit_plane(&moved, n, dip, 12), fit.pole)
+            };
+            (ramp(1.0) - ramp(-1.0)).abs() / 2.0
+        } else {
+            0.0
+        }
+    };
+    let lat_sd = sd(boots.iter().map(|b| b.0).collect()).hypot(pole_sd).hypot(terrain_sd);
     let tilt_sd = sd(boots.iter().map(|b| b.1).collect());
     let (t, td, ta, tc) = tilt(n, fit.pole, fit.south);
     let pole_alt = dot(fit.pole, n).clamp(-1.0, 1.0).asin().to_degrees();
     let lat = lat_of(n, fit.pole);
     let nclear = clear.iter().filter(|c| **c).count();
-    let (quality, reason) = if nclear < 15 || cov < 40.0 {
-        (Quality::Poor, Some(format!("{nclear} clear horizon points over {cov:.0}° of azimuth")))
+    let (quality, reason) = if nclear < 15 || cov < 90.0 {
+        (Quality::Poor, Some(format!("{nclear} clear horizon points over {cov:.0}° of azimuth (needs 15 points over 90°)")))
     } else if share < 0.4 || rms > 0.5 {
         (Quality::Poor, Some(format!("terrain: only {:.0} % of the edge points near the fitted horizon lie on it (RMS {rms:.2}°)", share * 100.0)))
     } else if lat_sd > 1.0 || tilt_sd > 1.0 {
