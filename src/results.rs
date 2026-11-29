@@ -505,6 +505,9 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         if !lc.trims.is_empty() {
             lr.push(("Refit trim".into(), vec![d(lc.trims.iter().map(|t| format!("{} {}", t.0, lat_text(t.1, e.sign_known, 2))).collect::<Vec<_>>().join(", ")), t(" (default: a limit per ring)")]));
         }
+        if let Some(r) = &lc.released {
+            blocks.push(Block::Sentence(vec![t(format!("Latitude given because {r}."))]));
+        }
         if let Some(w) = &lc.move_warning {
             blocks.push(Block::Sentence(vec![d(w.clone())]));
         }

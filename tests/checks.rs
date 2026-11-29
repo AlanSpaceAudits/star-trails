@@ -257,3 +257,20 @@ fn mirror_verdict_needs_a_clear_margin() {
     assert!(!mirror_clear(&[32, 11, 9, 8])); // too few stars
     assert!(!mirror_clear(&[120, 60, 10, 5])); // under 3 times the next
 }
+
+#[test]
+fn per_track_pole_outweighs_soft_gates_only() {
+    use star_trails::pipeline::track_pole_releases;
+    use star_trails::tracks::TrackPoles;
+    let tp = |off: f64, mad: f64| TrackPoles { tracks: 200, min_turn_deg: 7.5, pole: [0.0, 0.0, 1.0], angle_deg: 50.0, offset_deg: off, mad_deg: mad, outlier_share: 0.1, slope: 0.0, per_track: vec![] };
+    let field = vec!["the field across the frame is 103°, under 120°".to_string()];
+    let spread = vec!["the lens rules, the centre held or fitted and the trim choices give latitudes 2.3° apart, over 2°".to_string()];
+    let edge = vec!["the pole lies at the edge of the frame".to_string()];
+    assert!(track_pole_releases(&field, Some(&tp(0.05, 0.7)), 0.3, 0.05, 103.0));
+    assert!(track_pole_releases(&spread, Some(&tp(0.12, 1.6)), 2.3, 0.1, 150.0));
+    assert!(!track_pole_releases(&spread, Some(&tp(0.24, 3.67)), 2.3, 0.1, 190.0)); // wide per-track scatter (a tilted fulldome)
+    assert!(!track_pole_releases(&spread, Some(&tp(1.1, 1.8)), 4.6, 0.5, 150.0)); // poles disagree
+    assert!(!track_pole_releases(&spread, Some(&tp(0.1, 1.0)), 13.9, 0.2, 104.0)); // spread too large
+    assert!(!track_pole_releases(&edge, Some(&tp(0.1, 1.0)), 0.3, 0.1, 150.0)); // not a soft gate
+    assert!(!track_pole_releases(&field, None, 0.3, 0.05, 103.0));
+}

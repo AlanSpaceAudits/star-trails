@@ -282,6 +282,8 @@ pub struct LatChecks {
     pub free_lens: Option<f64>,
     /// Pole from one small circle per track (tracks of at least 7.5 deg of turn), median of the centres.
     pub track_poles: Option<crate::tracks::TrackPoles>,
+    /// Set when a soft gate (field, method spread, resampling) was outweighed by the per-track pole agreeing: the reasons.
+    pub released: Option<String>,
     /// Stated uncertainty: the bootstrap sd and half the method range, added in quadrature.
     pub total_sd: Option<f64>,
     /// How far the heads reach from the lens axis around it: (cosine amplitude deg, image angle of the far side deg,
@@ -462,6 +464,15 @@ pub fn lens_from_json(p: &Path) -> Result<Fisheye, String> {
         _ => return Err(format!("--lens-from {}: camera.model not understood", p.display())),
     };
     Ok(Fisheye { cx: num("cx")?, cy: num("cy")?, k: num("k")?, model })
+}
+
+/// True when the per-track pole outweighs the soft gates: every reason is a field under 120 deg, a method spread or a
+/// resampling spread; the per-track pole (40 tracks or more) lies within 0.6 deg of the rotation-fit pole with a scatter
+/// of at most 3 deg; the method spread is at most 5 deg, the resampled sd at most 1.5 deg and the field at least 60 deg.
+pub fn track_pole_releases(why: &[String], tp: Option<&crate::tracks::TrackPoles>, method_spread: f64, sd: f64, field: f64) -> bool {
+    let soft = |w: &String| w.starts_with("the field across the frame") || w.starts_with("the lens rules, the centre held") || w.starts_with("the resampled pairs");
+    let agrees = tp.is_some_and(|t| t.tracks >= 40 && t.offset_deg <= 0.6 && t.mad_deg <= 3.0);
+    agrees && !why.is_empty() && why.iter().all(soft) && method_spread <= 5.0 && sd <= 1.5 && field.abs() >= 60.0
 }
 
 /// One night of a `--batch` run: latitude (None when not measurable), stated ±, why not measurable, and the fit:
@@ -1274,6 +1285,25 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         // a 1 sd spread above 1 deg puts the 95 % range over more than 4 deg: the footage does not fix the latitude
         if let Some(e) = lat_est.as_ref().filter(|e| e.sd_deg > 1.0) {
             why.push(format!("the resampled pairs give latitudes ± {:.1}° apart (1 sd), above 1°", e.sd_deg));
+        }
+        // the per-track pole is a second pole that shares neither the pair model nor the refit trim: when it agrees
+        // closely with the rotation fit, a moderate spread of the method choices, of the resampling or a field under
+        // 120 deg does not hold the latitude back; when it disagrees, the latitude is held back whatever else passes.
+        // Thresholds from the dev pool audit of v0.2.6 (gated clips against their would-be error).
+        let sd = lat_est.as_ref().map_or(f64::INFINITY, |e| e.sd_deg);
+        let tp = lat_checks.track_poles.as_ref().filter(|t| t.tracks >= 40);
+        if let (true, Some(t)) = (track_pole_releases(&why, tp, method_spread, sd, field), tp) {
+            lat_checks.released = Some(format!(
+                "the per-track pole ({} tracks) lies {:.2}° from the pole of the rotation fit, with a scatter of {:.2}°. This outweighs: {}",
+                t.tracks,
+                t.offset_deg,
+                t.mad_deg,
+                why.join("; ")
+            ));
+            why.clear();
+        }
+        if let Some(t) = tp.filter(|t| t.offset_deg > 1.0) {
+            why.push(format!("the per-track pole lies {:.1}° from the pole of the rotation fit, over 1°: the two poles disagree", t.offset_deg));
         }
         if !why.is_empty() {
             lat_checks.not_measurable = Some(why.join("; "));
