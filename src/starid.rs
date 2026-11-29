@@ -238,6 +238,8 @@ pub struct Input<'a> {
     /// Full-frame pixels per detection-grid pixel.
     pub factor: f64,
     pub epoch: f64,
+    /// UTC of the reference frame (seconds since 1970), when known: planets are then left out.
+    pub utc: Option<f64>,
 }
 
 /// Clusters of heads turned back to the reference frame.
@@ -473,6 +475,9 @@ fn cam_pix(cam: &Cam, v: V3) -> Option<(f64, f64)> {
 enum Proj {
     Radial(Fisheye),
     Equi(Equirect),
+    /// A radial lens with the vertical image scale `asp` times the horizontal one (non-square pixels; Kapali et al.,
+    /// 2025, Sec. 4.1.1, separate Fx and Fy).
+    Aspect(Fisheye, f64),
 }
 
 impl Proj {
@@ -490,12 +495,17 @@ impl Proj {
                 (th <= f.model.max_theta()).then_some((x, y))
             }
             Proj::Equi(e) => Some(e.pix(v)),
+            Proj::Aspect(f, a) => {
+                let (x, y, th) = f.pix(v);
+                (th <= f.model.max_theta()).then_some((x, f.cy + (y - f.cy) * a))
+            }
         }
     }
     fn ray(&self, x: f64, y: f64) -> V3 {
         match self {
             Proj::Radial(f) => f.ray(x, y),
             Proj::Equi(e) => e.ray(x, y),
+            Proj::Aspect(f, a) => f.ray(x, f.cy + (y - f.cy) / a),
         }
     }
     /// The camera from a full parameter vector (rotation 3, turn, then cx, cy, k and the rule's extras).
@@ -508,6 +518,10 @@ impl Proj {
                 model: f.model.with(&x[7..]),
             }),
             Proj::Equi(e) => Proj::Equi(*e),
+            Proj::Aspect(f, _) => {
+                let e = f.model.extra();
+                Proj::Aspect(Fisheye { cx: x[4], cy: x[5], k: x[6], model: f.model.with(&x[7..7 + e]) }, x[7 + e])
+            }
         }
     }
     fn vector(&self) -> Vec<f64> {
@@ -518,6 +532,12 @@ impl Proj {
                 v
             }
             Proj::Equi(_) => vec![],
+            Proj::Aspect(f, a) => {
+                let mut v = vec![f.cx, f.cy, f.k];
+                v.extend(f.model.params());
+                v.push(*a);
+                v
+            }
         }
     }
 }
@@ -605,6 +625,8 @@ pub struct LensCal {
     pub p90_px: f64,
     pub median_arcmin: f64,
     pub points: usize,
+    /// Vertical over horizontal image scale, when fitted (non-square pixels).
+    pub aspect: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -647,6 +669,58 @@ pub struct StarId {
     /// Attitude at the reference frame: rows map an equatorial vector (catalogue epoch) to the lens frame.
     #[serde(skip)]
     pub rot: Option<[V3; 3]>,
+    /// Footage stars left out because a planet was there (with the catalogue star they had taken).
+    pub planets_masked: Vec<String>,
+}
+
+/// Mean Keplerian elements and rates per Julian century of the planets (a au, e, I, L, long. perihelion, long. node,
+/// degrees), J2000 ecliptic, valid 1800 to 2050: Standish, E. M., Keplerian Elements for Approximate Positions of the
+/// Major Planets, JPL Solar System Dynamics, Table 1.
+const PLANETS: [(&str, [f64; 6], [f64; 6]); 6] = [
+    ("Mercury", [0.38709927, 0.20563593, 7.00497902, 252.25032350, 77.45779628, 48.33076593], [0.00000037, 0.00001906, -0.00594749, 149472.67411175, 0.16047689, -0.12534081]),
+    ("Venus", [0.72333566, 0.00677672, 3.39467605, 181.97909950, 131.60246718, 76.67984255], [0.00000390, -0.00004107, -0.00078890, 58517.81538729, 0.00268329, -0.27769418]),
+    ("Earth", [1.00000261, 0.01671123, -0.00001531, 100.46457166, 102.93768193, 0.0], [0.00000562, -0.00004392, -0.01294668, 35999.37244981, 0.32327364, 0.0]),
+    ("Mars", [1.52371034, 0.09339410, 1.84969142, -4.55343205, -23.94362959, 49.55953891], [0.00001847, 0.00007882, -0.00813131, 19140.30268499, 0.44441088, -0.29257343]),
+    ("Jupiter", [5.20288700, 0.04838624, 1.30439695, 34.39644051, 14.72847983, 100.47390909], [-0.00011607, -0.00013253, -0.00183714, 3034.74612775, 0.21252668, 0.20469106]),
+    ("Saturn", [9.53667594, 0.05386179, 2.48599187, 49.95424423, 92.59887831, 113.66242448], [-0.00125060, -0.00050991, 0.00193609, 1222.49362201, -0.41897216, -0.28867794]),
+];
+
+fn helio(el: &[f64; 6], rate: &[f64; 6], t: f64) -> V3 {
+    let e: Vec<f64> = (0..6).map(|i| el[i] + rate[i] * t).collect();
+    let (a, ec, inc, l, wbar, node) = (e[0], e[1], e[2].to_radians(), e[3], e[4], e[5]);
+    let w = (wbar - node).to_radians();
+    let m = (l - wbar).to_radians().rem_euclid(std::f64::consts::TAU);
+    let mut ea = m + ec * m.sin();
+    for _ in 0..20 {
+        ea -= (ea - ec * ea.sin() - m) / (1.0 - ec * ea.cos());
+    }
+    let (xp, yp) = (a * (ea.cos() - ec), a * (1.0 - ec * ec).sqrt() * ea.sin());
+    let (cw, sw, co, so, ci, si) = (w.cos(), w.sin(), node.to_radians().cos(), node.to_radians().sin(), inc.cos(), inc.sin());
+    [
+        (cw * co - sw * so * ci) * xp + (-sw * co - cw * so * ci) * yp,
+        (cw * so + sw * co * ci) * xp + (-sw * so + cw * co * ci) * yp,
+        (sw * si) * xp + (cw * si) * yp,
+    ]
+}
+
+/// Geocentric directions of the bright planets at a UTC instant, in the equatorial frame of `epoch` (RA, Dec of J2000
+/// precessed as the catalogue is): (name, unit vector).
+pub fn planets(utc_s: f64, epoch: f64) -> Vec<(&'static str, V3)> {
+    let t = (utc_s / 86400.0 + 2440587.5 - 2451545.0) / 36525.0;
+    let earth = helio(&PLANETS[2].1, &PLANETS[2].2, t);
+    let eps = 23.43928f64.to_radians();
+    PLANETS
+        .iter()
+        .filter(|p| p.0 != "Earth")
+        .map(|p| {
+            let h = helio(&p.1, &p.2, t);
+            let g = [h[0] - earth[0], h[1] - earth[1], h[2] - earth[2]];
+            let q = [g[0], g[1] * eps.cos() - g[2] * eps.sin(), g[1] * eps.sin() + g[2] * eps.cos()];
+            let (ra, dec) = ra_dec(normalize(q));
+            let (r2, d2) = precess(ra, dec, epoch);
+            (p.0, [d2.cos() * r2.cos(), d2.cos() * r2.sin(), d2.sin()])
+        })
+        .collect()
 }
 
 /// Greenwich mean sidereal time (radians) at a UTC instant (seconds since 1970): the IAU 1982 expression of
@@ -921,7 +995,7 @@ fn fit_attitude(cx: &Ctx, att0: &Att, proj0: Proj, pairs: &[(usize, usize)], fre
     let mut free: Vec<usize> = free
         .iter()
         .copied()
-        .filter(|&i| i < 4 || matches!(proj0, Proj::Radial { .. }))
+        .filter(|&i| i < 4 || matches!(proj0, Proj::Radial(..) | Proj::Aspect(..)))
         .filter(|&i| i != 3 || cx.multi)
         .collect();
     if !cx.multi && gate.is_some() {
@@ -982,8 +1056,13 @@ fn fit_attitude(cx: &Ctx, att0: &Att, proj0: Proj, pairs: &[(usize, usize)], fre
     );
     let x = expand(&sol.x);
     let proj = proj0.with(&x[..nl]);
-    if let Proj::Radial(f) = proj {
+    if let Proj::Radial(f) | Proj::Aspect(f, _) = proj {
         if !(f.k > 0.0) || f.model.params().iter().any(|p| !p.is_finite() || p.abs() > 5.0) {
+            return None;
+        }
+    }
+    if let Proj::Aspect(_, a) = proj {
+        if !(0.5..2.0).contains(&a) {
             return None;
         }
     }
@@ -1014,7 +1093,7 @@ fn match_all(cx: &Ctx, att: &Att, proj: &Proj, gate: f64, nobs: usize) -> Vec<(u
         .iter()
         .map(|c| {
             let v = at_time(att, cx.q, cx.inp, hyp_vec(c.v, cx.mirrored), cx.inp.t_ref);
-            if let Proj::Radial(_) = proj {
+            if let Proj::Radial(_) | Proj::Aspect(..) = proj {
                 if v[2] < -0.2 {
                     return None;
                 }
@@ -1322,7 +1401,22 @@ pub fn identify(inp: &Input) -> Option<StarId> {
     let mut lens = vec![];
     let (mut axis_ra, mut axis_dec, mut pole_axis) = (None, None, None);
     let mut best_rot: Option<[V3; 3]> = None;
-    if let Some(f) = hb.fit.clone() {
+    let mut planets_masked: Vec<String> = vec![];
+    if let Some(mut f) = hb.fit.clone() {
+        // planets circle the pole too: a footage star at a planet takes no catalogue star (Kapali et al., 2025, Sec. 4.2.1)
+        if let Some(utc) = inp.utc {
+            let pp: Vec<(&str, (f64, f64))> = planets(utc, inp.epoch).into_iter().filter_map(|(n, v)| f.proj.pix(mat_v(&f.att.rot, hyp_vec(v, mirrored))).map(|p| (n, p))).collect();
+            let near = |i: usize| pp.iter().find(|(_, p)| (p.0 - obs[i].px.0).hypot(p.1 - obs[i].px.1) < 3.0 * f.gate);
+            let kept: Vec<(usize, usize)> = f.pairs.iter().copied().filter(|&(i, _)| near(i).is_none()).collect();
+            planets_masked = f.pairs.iter().filter_map(|&(i, j)| near(i).map(|(n, _)| format!("{n} (not {})", cat[j].name))).collect();
+            if kept.len() < f.pairs.len() && kept.len() >= 8 {
+                let free: Vec<usize> = (0..4 + f.proj.vector().len()).collect();
+                if let Some((p2, a2)) = fit_attitude(&cx, &f.att, f.proj, &kept, &free, Some(f.gate)) {
+                    let (_, _, per) = misses(&cx, &a2, &p2, &kept, f.gate);
+                    f = Calib { att: a2, proj: p2, pairs: kept, per_star_px: per, gate: f.gate };
+                }
+            }
+        }
         for (n, &(i, j)) in f.pairs.iter().enumerate() {
             let c = &cat[j];
             matched.push(MatchedStar {
@@ -1351,18 +1445,21 @@ pub fn identify(inp: &Input) -> Option<StarId> {
                 .map(|&(i, _)| angle(f.proj.ray(obs[i].px.0, obs[i].px.1), [0.0, 0.0, 1.0]))
                 .collect::<Vec<_>>()
                 .pipe_median();
-            for rule in Lens::ALL {
-                let p0 = Proj::Radial(Fisheye {
-                    k: fc.k * fc.model.fwd(thm) / rule.fwd(thm),
-                    model: rule,
-                    ..fc
-                });
-                let free: Vec<usize> = (0..7 + rule.extra()).collect();
+            // every catalogue rule, then the four-term polynomial with the aspect free (Kapali et al., 2025, Eq. 1, Sec. 4.1.1)
+            let cands: Vec<(Lens, bool)> = Lens::CATALOG.iter().map(|&l| (l, false)).chain([(Lens::CATALOG[7], true)]).collect();
+            for (rule, asp) in cands {
+                let base = Fisheye { k: fc.k * fc.model.fwd(thm) / rule.fwd(thm), model: rule, ..fc };
+                let p0 = if asp { Proj::Aspect(base, 1.0) } else { Proj::Radial(base) };
+                let free: Vec<usize> = (0..7 + rule.extra() + usize::from(asp)).collect();
                 let Some((p, att)) = fit_attitude(&cx, &f.att, p0, &sub, &free, Some(f.gate)) else {
                     continue;
                 };
                 let (px, am, _) = misses(&cx, &att, &p, &f.pairs, f.gate);
-                let Proj::Radial(pf) = p else { continue };
+                let (pf, aspect) = match p {
+                    Proj::Radial(pf) => (pf, None),
+                    Proj::Aspect(pf, a) => (pf, Some(a)),
+                    _ => continue,
+                };
                 let mut s = px.clone();
                 s.sort_by(|a, b| a.total_cmp(b));
                 if s.is_empty() {
@@ -1377,6 +1474,7 @@ pub fn identify(inp: &Input) -> Option<StarId> {
                     p90_px: s[s.len() * 9 / 10] * inp.factor,
                     median_arcmin: am.pipe_median(),
                     points: px.len(),
+                    aspect,
                 });
             }
         }
@@ -1417,6 +1515,7 @@ pub fn identify(inp: &Input) -> Option<StarId> {
         axis_ra_deg: axis_ra,
         axis_dec_deg: axis_dec,
         rot: best_rot,
+        planets_masked,
         pole_from_axis_deg: pole_axis,
         seconds: t0.elapsed().as_secs_f64(),
     })
@@ -1490,6 +1589,9 @@ pub fn section(a: &crate::pipeline::Analysis, sid: &StarId) -> crate::results::S
             },
         ),
     ]));
+    if !sid.planets_masked.is_empty() {
+        blocks.push(Block::Rows(vec![("Planets left out".into(), vec![d(sid.planets_masked.join(", ")), t("; the attitude was fitted again without them".into())])]));
+    }
     if let Some(h) = &a.horizon_attitude {
         let mut rows = vec![
             ("Camera tilt".into(), vec![d(format!("{:.2}° from the zenith, leaning toward azimuth {:.1}°", h.tilt_deg, h.tilt_az_deg)), t(" (catalog stars, time and site)".into())]),
@@ -1530,7 +1632,7 @@ pub fn section(a: &crate::pipeline::Analysis, sid: &StarId) -> crate::results::S
     let lens_rows = sid
         .lens
         .iter()
-        .map(|c| vec![t(c.model.name().into()), d(format!("{:.2} px", c.median_px)), d(format!("{:.1}'", c.median_arcmin)), d(format!("{:.1}, {:.1}", c.cx, c.cy)), d(format!("{:.1}", c.k))])
+        .map(|c| vec![t(match c.aspect { Some(asp) => format!("{}, aspect {asp:.4}", c.model.name()), None => c.model.name().into() }), d(format!("{:.2} px", c.median_px)), d(format!("{:.1}'", c.median_arcmin)), d(format!("{:.1}, {:.1}", c.cx, c.cy)), d(format!("{:.1}", c.k))])
         .collect();
     let details = vec![
         Block::Table(vec!["lens rule".into(), "median miss".into(), "arcmin".into(), "cx, cy".into(), "k".into()], lens_rows, sid.lens_best),
@@ -1550,6 +1652,18 @@ pub fn section(a: &crate::pipeline::Analysis, sid: &StarId) -> crate::results::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planet_elements_place_the_sun() {
+        // at J2000.0 (2000-01-01 12:00 UT) the Sun is near RA 281.3 deg, Dec -23.0 deg: the Earth's elements give it back
+        let e = helio(&PLANETS[2].1, &PLANETS[2].2, 0.0);
+        let eps = 23.43928f64.to_radians();
+        let g = [-e[0], -e[1], -e[2]];
+        let q = [g[0], g[1] * eps.cos() - g[2] * eps.sin(), g[1] * eps.sin() + g[2] * eps.cos()];
+        let (ra, dec) = ra_dec(normalize(q));
+        assert!((ra.to_degrees() - 281.3).abs() < 0.5 && (dec.to_degrees() + 23.0).abs() < 0.3, "{} {}", ra.to_degrees(), dec.to_degrees());
+        assert_eq!(planets(946_728_000.0, 2000.0).len(), 5);
+    }
 
     #[test]
     fn horizon_attitude_finds_the_tilt() {
@@ -1662,6 +1776,7 @@ mod tests {
             south: Some(south_fit),
             factor: 1.0,
             epoch: 2026.0,
+            utc: None,
         };
         (heads, inp)
     }

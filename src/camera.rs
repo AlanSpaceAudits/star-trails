@@ -59,6 +59,8 @@ pub enum Lens {
     Rectilinear,
     Polynomial { k1: f64, k2: f64 },
     Brown { p1: f64, p2: f64 },
+    /// Kannala-Brandt with four terms, the OpenCV fisheye model (Kapali et al., 2025, Eq. 1).
+    Polynomial4 { k1: f64, k2: f64, k3: f64, k4: f64 },
 }
 
 impl Lens {
@@ -71,6 +73,17 @@ impl Lens {
         Lens::Polynomial { k1: 0.0, k2: 0.0 },
         Lens::Brown { p1: 0.0, p2: 0.0 },
     ];
+    /// The rules the catalog check tries: these and the four-term polynomial (not used by the footage fit yet).
+    pub const CATALOG: [Lens; 8] = [
+        Lens::Equidistant,
+        Lens::Equisolid,
+        Lens::Stereographic,
+        Lens::Orthographic,
+        Lens::Rectilinear,
+        Lens::Polynomial { k1: 0.0, k2: 0.0 },
+        Lens::Brown { p1: 0.0, p2: 0.0 },
+        Lens::Polynomial4 { k1: 0.0, k2: 0.0, k3: 0.0, k4: 0.0 },
+    ];
     pub fn name(self) -> &'static str {
         match self {
             Lens::Equidistant => "equidistant",
@@ -80,6 +93,7 @@ impl Lens {
             Lens::Rectilinear => "rectilinear",
             Lens::Polynomial { .. } => "polynomial",
             Lens::Brown { .. } => "brown",
+            Lens::Polynomial4 { .. } => "polynomial4",
         }
     }
     /// Same rule, whatever its fitted parameters.
@@ -91,6 +105,7 @@ impl Lens {
         match self {
             Lens::Polynomial { k1, k2 } => vec![k1, k2],
             Lens::Brown { p1, p2 } => vec![p1, p2],
+            Lens::Polynomial4 { k1, k2, k3, k4 } => vec![k1, k2, k3, k4],
             _ => vec![],
         }
     }
@@ -102,6 +117,7 @@ impl Lens {
         match self {
             Lens::Polynomial { .. } => Lens::Polynomial { k1: p[0], k2: p[1] },
             Lens::Brown { .. } => Lens::Brown { p1: p[0], p2: p[1] },
+            Lens::Polynomial4 { .. } => Lens::Polynomial4 { k1: p[0], k2: p[1], k3: p[2], k4: p[3] },
             l => l,
         }
     }
@@ -126,6 +142,10 @@ impl Lens {
                 let u = th.min(PI / 2.0 - 1e-6).tan();
                 u * (1.0 + p1 * u * u + p2 * u.powi(4))
             }
+            Lens::Polynomial4 { k1, k2, k3, k4 } => {
+                let t2 = th * th;
+                th * (1.0 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))))
+            }
         }
     }
     /// Angle theta from the lens axis for r / k: closed form, or Newton iteration for the polynomial and Brown rules.
@@ -141,6 +161,24 @@ impl Lens {
                 for _ in 0..30 {
                     let f = t + k1 * t.powi(3) + k2 * t.powi(5) - x;
                     let d = 1.0 + 3.0 * k1 * t * t + 5.0 * k2 * t.powi(4);
+                    if d.abs() < 1e-9 {
+                        break;
+                    }
+                    let nt = (t - f / d).clamp(0.0, PI);
+                    if (nt - t).abs() < 1e-13 {
+                        t = nt;
+                        break;
+                    }
+                    t = nt;
+                }
+                t
+            }
+            Lens::Polynomial4 { k1, k2, k3, k4 } => {
+                let mut t = x;
+                for _ in 0..40 {
+                    let t2 = t * t;
+                    let f = t * (1.0 + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4)))) - x;
+                    let d = 1.0 + t2 * (3.0 * k1 + t2 * (5.0 * k2 + t2 * (7.0 * k3 + t2 * 9.0 * k4)));
                     if d.abs() < 1e-9 {
                         break;
                     }
@@ -181,6 +219,7 @@ impl Lens {
             Lens::Rectilinear => "r = k tan θ, θ below 90°",
             Lens::Polynomial { .. } => "r = k(θ + k1 θ³ + k2 θ⁵)",
             Lens::Brown { .. } => "r = k u(1 + p1 u² + p2 u⁴), u = tan θ",
+            Lens::Polynomial4 { .. } => "r = k θ(1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸)",
         }
     }
     pub fn inverse_formula(self) -> &'static str {
@@ -192,6 +231,7 @@ impl Lens {
             Lens::Rectilinear => "θ = atan(r / k)",
             Lens::Polynomial { .. } => "θ solves θ + k1 θ³ + k2 θ⁵ = r / k (Newton iteration)",
             Lens::Brown { .. } => "u solves u(1 + p1 u² + p2 u⁴) = r / k (Newton iteration), θ = atan u",
+            Lens::Polynomial4 { .. } => "θ solves θ(1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸) = r / k (Newton iteration)",
         }
     }
 }
@@ -202,13 +242,14 @@ impl std::str::FromStr for Lens {
         let s = s.to_ascii_lowercase();
         let s = match s.as_str() {
             "kannala-brandt" | "kb" | "poly" => "polynomial",
+            "kb4" | "opencv-fisheye" | "poly4" => "polynomial4",
             "gnomonic" | "normal" => "rectilinear",
             o => o,
         };
-        Lens::ALL
+        Lens::CATALOG
             .into_iter()
             .find(|l| l.name() == s)
-            .ok_or(format!("unknown lens '{s}': use auto, equidistant, equisolid, stereographic, orthographic, rectilinear, polynomial or brown"))
+            .ok_or(format!("unknown lens '{s}': use auto, equidistant, equisolid, stereographic, orthographic, rectilinear, polynomial, polynomial4 or brown"))
     }
 }
 
@@ -432,5 +473,20 @@ mod tests {
         // azimuth grows clockwise seen from above (compass sense), a negative turn about z
         let b = e.ray(499.5, 499.5);
         assert!((dot(cross(a, b), [0.0, 0.0, -1.0]) - 1.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod poly4_tests {
+    use super::*;
+    #[test]
+    fn four_term_polynomial_inverts() {
+        let l = Lens::Polynomial4 { k1: -0.05, k2: 0.004, k3: -0.0005, k4: 0.00002 };
+        for th in [0.0f64, 0.3, 0.9, 1.4, 1.6] {
+            assert!((l.inv(l.fwd(th)) - th).abs() < 1e-10, "{th}");
+        }
+        assert_eq!(l.extra(), 4);
+        assert_eq!("kb4".parse::<Lens>().unwrap().name(), "polynomial4");
+        assert_eq!(l.with(&l.params()).params(), l.params());
     }
 }

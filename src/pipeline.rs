@@ -614,11 +614,27 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     // footage only unless checks are on: the catalogue is not read at all
     if o.with_checks && o.identify {
         progress("check against catalog stars", 0.95);
-        a.starid = identify(&a);
+        a.starid = identify(&a, obs_time(&a, o, a.view_frame).map(|t| t.0));
         a.horizon_attitude = horizon_attitude(&a, o);
     }
     progress("done", 1.0);
     Ok(a)
+}
+
+/// UTC (seconds since 1970) of frame `r`: from --time (the first frame) and the interval, or the frame times of the
+/// files; with where it came from.
+pub fn obs_time(a: &Analysis, o: &Opts, r: usize) -> Option<(f64, String)> {
+    let m = a.metadata.clone().unwrap_or_default();
+    let interval = o.interval.or(m.interval_s.as_ref().map(|i| i.0));
+    match (&o.time, m.frame_times.get(r).copied().flatten()) {
+        (Some(ts), _) => {
+            let t0 = crate::metadata::parse_datetime(ts)?;
+            let iv = if r == 0 { 0.0 } else { interval? };
+            Some((t0 + iv * r as f64, format!("--time {ts} for the first frame, {iv} s between frames")))
+        }
+        (None, Some(t)) if m.times_from.is_some() => Some((t, format!("frame time from {}", m.times_from.clone().unwrap_or_default()))),
+        _ => None,
+    }
 }
 
 /// The camera in the horizon frame from the catalog attitude, when a time and a site are known: the site from --lat and
@@ -633,16 +649,7 @@ pub fn horizon_attitude(a: &Analysis, o: &Opts) -> Option<crate::starid::Horizon
         (_, _, Some(la), Some(lo)) => (la.0, lo.0, format!("{} / {}", la.1, lo.1)),
         _ => return None,
     };
-    let r = sid.ref_frame;
-    let interval = o.interval.or(m.interval_s.as_ref().map(|i| i.0));
-    let (t, time_from) = match (&o.time, m.frame_times.get(r).copied().flatten()) {
-        (Some(ts), _) => {
-            let t0 = crate::metadata::parse_datetime(ts)?;
-            (t0 + interval? * r as f64, format!("--time {ts} for the first frame, {} s between frames", interval?))
-        }
-        (None, Some(t)) if m.times_from.is_some() => (t, format!("frame time from {}", m.times_from.clone().unwrap_or_default())),
-        _ => return None,
-    };
+    let (t, time_from) = obs_time(a, o, sid.ref_frame)?;
     let mut h = crate::starid::horizon_attitude(&rot, sid.mirrored, t, lat, lon);
     h.site_from = site_from;
     h.time_from = time_from;
@@ -650,7 +657,7 @@ pub fn horizon_attitude(a: &Analysis, o: &Opts) -> Option<crate::starid::Horizon
 }
 
 /// Star identification from the heads and the fit of an analysis.
-pub fn identify(a: &Analysis) -> Option<crate::starid::StarId> {
+pub fn identify(a: &Analysis, utc: Option<f64>) -> Option<crate::starid::StarId> {
     let (t, d) = (a.track.as_ref()?, a.detect.as_ref()?);
     let f = d.factor;
     let (dw, dh) = (a.w / f, a.h / f);
@@ -694,7 +701,8 @@ pub fn identify(a: &Analysis) -> Option<crate::starid::StarId> {
         pole: a.sky.pole,
         south: a.sky.south,
         factor: f as f64,
-        epoch: year,
+        epoch: utc.map_or(year, |t| 1970.0 + t / 31_557_600.0),
+        utc,
     })
 }
 

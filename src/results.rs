@@ -145,9 +145,13 @@ fn theta_lines(l: Lens, r: f64, k: f64) -> Vec<Spans> {
                 d(ks),
                 t(" = "),
                 d(num(r / k, 4)),
-                t("  →  θ = "),
+                t(", so θ = "),
                 d(deg(th, 3)),
             ],
+        ],
+        Lens::Polynomial4 { .. } => vec![
+            vec![v("θ"), t("(1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸) = "), v("r"), t(" / "), v("k"), t("   (solved for θ by Newton iteration)")],
+            vec![v("r"), t(" / "), v("k"), t(" = "), d(rs), t(" / "), d(ks), t(" = "), d(num(r / k, 4)), t(", so "), v("θ"), t(" = "), d(deg(th, 3))],
         ],
         Lens::Brown { p1, p2 } => vec![
             vec![v("u"), t("(1 + "), v("p1"), t(" "), v("u"), t("² + "), v("p2"), t(" "), v("u"), t("⁴) = "), v("r"), t(" / "), v("k"), t(",  "), v("θ"), t(" = atan "), v("u"), t("   (u by Newton iteration)")],
@@ -167,7 +171,7 @@ fn theta_lines(l: Lens, r: f64, k: f64) -> Vec<Spans> {
                 d(ks),
                 t(" = "),
                 d(num(r / k, 4)),
-                t("  →  u = "),
+                t(", so u = "),
                 d(num(th.to_radians().tan(), 4)),
                 t(",  θ = "),
                 d(deg(th, 3)),
@@ -671,7 +675,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         }
         if let Some((iv, src)) = &m.interval_s {
             let turn = 360.0 * iv / 86164.1;
-            let mut v = vec![g(format!("{} s", num(*iv, 2))), t(format!(" ({src}) → turn {} per frame", deg(turn, 4)))];
+            let mut v = vec![g(format!("{} s", num(*iv, 2))), t(format!(" ({src}) gives a turn of {} per frame", deg(turn, 4)))];
             if let (Some(tr), Some(dt)) = (&a.track, a.detect) {
                 v.extend([t("; the fit gives "), d(deg((tr.a / dt.step as f64).abs().to_degrees(), 4))]);
             }
