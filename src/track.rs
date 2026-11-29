@@ -595,6 +595,10 @@ pub struct TrackFit {
     pub p90_px: f64,
 }
 
+/// How mismatched pairs are left out before the refit: 0 none, 1 against the median miss of all pairs, 2 against the
+/// median miss of the pairs at a similar distance from the centre of the pairs (8 rings). Set by the latitude study.
+pub static TRIM_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
 const OPTS: lm::Opts = lm::Opts { soft_l1: Some(2.0), jac_scale: false };
 
 /// soft_l1 fits (f_scale 2 px) from each start; the lowest cost wins.
@@ -674,10 +678,26 @@ pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Re
     // mismatched pairs still pull a soft-L1 fit (they move the pole away from the equator): fit again twice on the
     // pairs that miss by less than 3 x the median (at least 1.5 px)
     let (mut x, mut nfev, mut inliers) = (x, r.nfev, p.len());
-    for _ in 0..2 {
+    let mode = TRIM_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..if mode == 0 { 0 } else { 2 } {
         let e: Vec<f64> = residuals(&x, p, m).chunks(2).map(|c| c[0].hypot(c[1])).collect();
-        let lim = (3.0 * percentile(&e, 50.0)).max(1.5);
-        let keep: Vec<[f64; 4]> = p.iter().zip(&e).filter(|(_, e)| **e < lim).map(|(q, _)| *q).collect();
+        let keep: Vec<[f64; 4]> = if mode == 2 {
+            // ring of each pair by its distance from the centre of the pairs
+            let (mx, my) = (p.iter().map(|q| q[0]).sum::<f64>() / p.len() as f64, p.iter().map(|q| q[1]).sum::<f64>() / p.len() as f64);
+            let r: Vec<f64> = p.iter().map(|q| (q[0] - mx).hypot(q[1] - my)).collect();
+            let rmax = r.iter().cloned().fold(0.0, f64::max).max(1e-9);
+            let ring = |v: f64| ((v / rmax * 8.0) as usize).min(7);
+            let lims: Vec<f64> = (0..8)
+                .map(|k| {
+                    let v: Vec<f64> = e.iter().zip(&r).filter(|(_, rr)| ring(**rr) == k).map(|(e, _)| *e).collect();
+                    if v.len() < 30 { f64::INFINITY } else { (3.0 * percentile(&v, 50.0)).max(1.5) }
+                })
+                .collect();
+            p.iter().zip(&e).zip(&r).filter(|((_, e), rr)| **e < lims[ring(**rr)]).map(|((q, _), _)| *q).collect()
+        } else {
+            let lim = (3.0 * percentile(&e, 50.0)).max(1.5);
+            p.iter().zip(&e).filter(|(_, e)| **e < lim).map(|(q, _)| *q).collect()
+        };
         if keep.len() < 20 || keep.len() == inliers {
             break;
         }

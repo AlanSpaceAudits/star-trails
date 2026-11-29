@@ -139,7 +139,8 @@ A video is unpacked to the system temporary folder. On some Linux systems that f
 
 ### No verdict and no latitude from a poor fit
 
-A result that misleads is worse than none. The results say "No verdict: the fit is not good enough (reason)", and give no latitude, when:
+A result that misleads is worse than none. The results say "No verdict: the fit is not good enough (reason)", and give no latitude
+(from the camera-up rule, the horizon or the two ends of the axis), when:
 
 - the fit misses by a median of more than 2 px (3 px on a 2048 px detection grid),
 - fewer than 500 star pairs are left,
@@ -488,8 +489,14 @@ v' = v cos a + (s x v) sin a + s (s . v)(1 - cos a)
    Loss: soft-L1 with f_scale 2 px. Starts: u = 30, 50, 70 deg; w every 45 deg; a = +0.01 and -0.01. The start with the lowest cost wins.
    The solver is a port of `scipy.optimize.least_squares` (trust region reflective, exact solver).
    Mismatched pairs (a head paired with the wrong star) still pull a soft-L1 fit: they lower the fitted turn and move the pole away from the equator.
-   So the fit is then made again twice, each time on the pairs that miss by less than 3 × the median miss (at least 1.5 px).
+   So the fit is then made again twice, each time on the pairs that miss by less than 3 × the median miss of the pairs at a similar
+   distance from the centre (8 rings; at least 1.5 px). The limit is set per ring because the noise of a head, and its motion in pixels,
+   change from the centre to the edge: one limit for all would drop good pairs from the noisier rings first.
    On synthetic star pairs with 10 % mismatches this takes the latitude error from up to +0.48° to within ±0.12°; without mismatches the error was already near 0.
+   With noise that grows toward the edge (4 × at the 90° circle) the errors are +0.5° to +1.3° without the refit, +0.4° to +1.0° with one limit for all
+   pairs, and +0.05° to +0.64° with the limit per ring (`examples/latitude_bias.rs`).
+   A fisheye fit is kept only with its centre within one span of the pairs' extent and its scale between 0.02 and 20 spans;
+   the scale enters as |k|. A lens rule without such a fit is left out of the comparison.
 4. Lens model. The equidistant fit runs from the grid of starts. The other three models start from it, with the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2 and -0.2 rad.
    With `--lens auto` the model with the lowest median miss is used for every later step: the reprojections, the circles, the slope test, the control skies and the zenith.
    The report lists the median miss of each model and the miss in 16 rings from the centre (1/16 of the image-circle radius each). A model that fits the lens keeps the miss flat out to the edge.

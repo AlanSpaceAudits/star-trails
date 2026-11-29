@@ -22,9 +22,13 @@ fn main() {
     let circle_given = a.iter().any(|x| x == "circle");
     let min_alt: f64 = a.iter().find_map(|x| x.strip_prefix("alt=").and_then(|v| v.parse().ok())).unwrap_or(0.0);
     let noise: f64 = a.iter().find_map(|x| x.strip_prefix("noise=").and_then(|v| v.parse().ok())).unwrap_or(0.3);
+    // noise that grows toward the edge: sigma = noise x (1 + edge x (r / r90)^2)
+    let edge: f64 = a.iter().find_map(|x| x.strip_prefix("edge=").and_then(|v| v.parse().ok())).unwrap_or(0.0);
+    let mode: u8 = a.iter().find_map(|x| x.strip_prefix("trim=").and_then(|v| v.parse().ok())).unwrap_or(2);
+    track::TRIM_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
     let (w, h) = (1024usize, 1024usize);
-    let truths = [Lens::Equidistant, Lens::Equisolid, Lens::Stereographic, Lens::Polynomial { k1: -0.04, k2: 0.003 }];
-    println!("refraction {refr}, circle given {circle_given}, min altitude {min_alt}, noise {noise} px");
+    let truths: Vec<Lens> = if a.iter().any(|x| x == "quick") { vec![Lens::Equidistant, Lens::Equisolid] } else { vec![Lens::Equidistant, Lens::Equisolid, Lens::Stereographic, Lens::Polynomial { k1: -0.04, k2: 0.003 }] };
+    println!("refraction {refr}, circle given {circle_given}, min altitude {min_alt}, noise {noise} px, edge {edge}, trim mode {mode}");
     for tl in truths {
         for lat in [25.0f64, 45.0, 60.0] {
             let r90 = 480.0;
@@ -44,7 +48,9 @@ fn main() {
                 if va[2].acos() > lim || vb[2].acos() > lim { continue; }
                 let (x0, y0, _) = cam.pix(va);
                 let (x1, y1, _) = cam.pix(vb);
-                let g = |r: &mut NpRng| { let u1 = r.uniform(1e-12, 1.0); let u2 = r.uniform(0.0, 1.0); (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos() * noise };
+                let rr = (x0 - cam.cx).hypot(y0 - cam.cy) / r90;
+                let sig = noise * (1.0 + edge * rr * rr);
+                let g = |r: &mut NpRng| { let u1 = r.uniform(1e-12, 1.0); let u2 = r.uniform(0.0, 1.0); (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos() * sig };
                 let mut q = [x0 + g(&mut rng), y0 + g(&mut rng), x1 + g(&mut rng), y1 + g(&mut rng)];
                 if !a.iter().any(|x| x == "noout") && rng.uniform(0.0, 1.0) < 0.1 { q[2] += rng.uniform(-15.0, 15.0); q[3] += rng.uniform(-15.0, 15.0); }
                 p.push(q);
