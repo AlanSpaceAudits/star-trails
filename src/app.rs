@@ -72,6 +72,8 @@ struct App {
     interval: String,
     center_on_circle: bool,
     mirrored: bool,
+    identify: bool,
+    footage_only: bool,
     lat: String,
     size: String,
     step: String,
@@ -106,6 +108,8 @@ impl Default for App {
             interval: String::new(),
             center_on_circle: false,
             mirrored: false,
+            identify: false,
+            footage_only: true,
             lat: String::new(),
             size: "3200x1600".into(),
             step: String::new(),
@@ -184,8 +188,11 @@ impl App {
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
             center_on_circle: self.center_on_circle,
             mirrored: self.mirrored,
+            identify: self.identify,
+            with_checks: !self.footage_only,
             interval: num(&self.interval, "interval")?.filter(|x| *x > 0.0),
             credit: self.credit.clone(),
+            ..Opts::default()
         })
     }
 
@@ -355,6 +362,12 @@ impl App {
             ui.end_row();
             ui.label("Footage");
             ui.checkbox(&mut self.mirrored, "mirrored (flip left to right)");
+            ui.end_row();
+            ui.label("Sources");
+            ui.checkbox(&mut self.footage_only, "Footage only (no outside sources)");
+            ui.end_row();
+            ui.label("Checks");
+            ui.add_enabled(!self.footage_only, egui::Checkbox::new(&mut self.identify, "Check against catalog stars"));
             ui.end_row();
             field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
             field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");

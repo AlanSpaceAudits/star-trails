@@ -545,6 +545,9 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             last.details.push(Block::Rows(vec![("Note".into(), vec![t(n.clone())])]));
         }
     }
+    if let Some(sid) = &a.starid {
+        out.push(crate::starid::section(a, sid));
+    }
     out
 }
 

@@ -69,11 +69,15 @@ pub struct Opts {
     /// Flip every frame left to right before anything else.
     pub mirrored: bool,
     pub credit: String,
+    /// Outside sources allowed (off: footage only, the default). Checks such as the catalogue stars run only with it.
+    pub with_checks: bool,
+    /// Check against catalog stars (video only, needs `with_checks`). It never changes the footage-only results.
+    pub identify: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, credit: String::new(), with_checks: false, identify: false }
     }
 }
 
@@ -166,6 +170,8 @@ pub struct Analysis {
     pub center_on_circle: bool,
     pub lat: LatChecks,
     pub mirrored: bool,
+    /// Stars identified against the catalogue: mirrored or not, which pole, and a lens from the star directions.
+    pub starid: Option<crate::starid::StarId>,
 }
 
 /// Other latitudes from the same footage, to show how firmly the footage fixes it.
@@ -289,6 +295,66 @@ fn stretch(g: &[u8], w: usize, h: usize) -> (Vec<u8>, RgbImage) {
 }
 
 pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, String> {
+    let mut a = analyze_fit(input, o, progress)?;
+    // footage only unless checks are on: the catalogue is not read at all
+    if o.with_checks && o.identify {
+        progress("check against catalog stars", 0.95);
+        a.starid = identify(&a);
+    }
+    progress("done", 1.0);
+    Ok(a)
+}
+
+/// Star identification from the heads and the fit of an analysis.
+pub fn identify(a: &Analysis) -> Option<crate::starid::StarId> {
+    let (t, d) = (a.track.as_ref()?, a.detect.as_ref()?);
+    let f = d.factor;
+    let (dw, dh) = (a.w / f, a.h / f);
+    let load = |i: usize| -> Option<Vec<u8>> {
+        let (w, h, g) = load_gray_m(a.frame_paths.get(i)?, a.mirrored).ok()?;
+        Some(track::box_down(&g, w, h, f).2)
+    };
+    let r = (6.0 * d.side / 1024.0).round().max(2.0) as usize;
+    let built = a.trails.as_ref().is_some_and(|t| t.built);
+    let bright = if built {
+        load(a.view_frame).map(|g| track::highpass(&g, dw, dh, r))
+    } else {
+        let prev = (0..a.view_frame).rev().find(|&i| a.used[i]);
+        match (load(a.view_frame), prev.and_then(load)) {
+            (Some(c), Some(p)) => Some(c.iter().zip(&p).map(|(c, p)| c.saturating_sub(*p)).collect()),
+            _ => None,
+        }
+    };
+    // footage without trails: the stars of the reference frame itself, followed in 8 other used frames
+    let frame = if built {
+        let u: Vec<usize> = (0..a.used.len()).filter(|&i| a.used[i] && i != a.view_frame).collect();
+        let pick: Vec<usize> = (0..u.len().min(8)).map(|n| u[(2 * n + 1) * u.len() / (2 * u.len().min(8))]).collect();
+        let others: Vec<(f64, Vec<u8>)> = pick.par_iter().filter_map(|&i| load(i).map(|g| (i as f64, track::highpass(&g, dw, dh, r)))).collect();
+        bright.clone().map(|b| (b, others))
+    } else {
+        None
+    };
+    let year = 1970.0 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(56.0 * 31_557_600.0, |x| x.as_secs_f64()) / 31_557_600.0;
+    crate::starid::identify(&crate::starid::Input {
+        heads: &a.heads,
+        cam: t.cam,
+        s: t.s,
+        a: t.a,
+        step: d.step,
+        w: dw,
+        h: dh,
+        side: d.side,
+        t_ref: a.view_frame as f64,
+        bright,
+        frame,
+        pole: a.sky.pole,
+        south: a.sky.south,
+        factor: f as f64,
+        epoch: year,
+    })
+}
+
+fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, String> {
     let mut notes = vec![];
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("star_trails").to_string();
     let mut tmp = None;
@@ -619,7 +685,6 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         (_, Some(p)) => (histogram(&p.resid_deg, 40, 0.0, 40.0), "deg"),
         _ => (vec![], ""),
     };
-    progress("done", 1.0);
     Ok(Analysis {
         input: input.display().to_string(),
         stem,
@@ -674,6 +739,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         center_on_circle: o.center_on_circle,
         lat: lat_checks,
         mirrored: o.mirrored,
+        starid: None,
     })
 }
 
@@ -777,6 +843,7 @@ impl Analysis {
             "notes": self.notes,
             "credit": self.credit,
             "output_size": [self.size.0, self.size.1],
+            "check_against_catalog_stars": self.starid.as_ref().map(|sid| crate::starid::check_json(self, sid)),
         })
     }
 

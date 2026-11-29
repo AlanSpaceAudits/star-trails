@@ -13,7 +13,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored] [--footage-only|--with-checks] [--identify]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
   --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
@@ -33,6 +33,10 @@ Usage:
   --interval: seconds between frames; holds the turn per frame at 360 deg x interval / 86,164.1 s.
   --details: also print the technical extras of each section.
   --mirrored: the footage is mirrored left to right; flip every frame first.
+  --footage-only: use the footage alone, no outside sources (the default).
+  --with-checks: allow checks against outside sources; the footage-only results do not change.
+  --identify: with --with-checks, check against catalog stars (mirrored or not, which pole, a lens from the star
+              directions) in its own section.
   --video: also write playback videos of the three views with the circles (needs ffmpeg).";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
@@ -54,6 +58,12 @@ fn cli(a: &[String]) -> Result<(), String> {
             while let Some(x) = it.next() {
                 if x == "--details" {
                     details = true;
+                } else if x == "--identify" {
+                    o.identify = true;
+                } else if x == "--with-checks" {
+                    o.with_checks = true;
+                } else if x == "--footage-only" {
+                    o.with_checks = false;
                 } else if x == "--video" {
                     video = true;
                 } else if x == "--mirrored" {
@@ -99,12 +109,18 @@ fn cli(a: &[String]) -> Result<(), String> {
                     return Err("give exactly one input".into());
                 }
             }
+            if o.identify && !o.with_checks {
+                eprintln!("--identify needs --with-checks; footage only, the catalog check is skipped.");
+            }
             let input = input.ok_or(format!("give an input\n\n{USAGE}"))?;
             let out = out.unwrap_or_else(|| default_out(&input));
             let t0 = std::time::Instant::now();
             let r = analyze(&input, &o, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))?;
             use std::io::IsTerminal;
             print!("{}", star_trails::results::text(&r, std::io::stdout().is_terminal(), details));
+            if let Some(w) = r.starid.as_ref().and_then(|sid| star_trails::starid::mirror_warning(&r, sid)) {
+                eprintln!("Warning: {w}");
+            }
             for p in r.write(&out)? {
                 println!("wrote {}", p.display());
             }

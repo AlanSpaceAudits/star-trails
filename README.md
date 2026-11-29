@@ -155,6 +155,35 @@ The motion alone cannot show a mirror: a mirrored southern sky turns like a nort
 When a typed latitude and the sense of rotation point to different hemispheres, the results say "the footage may be mirrored, or the latitude sign is wrong".
 Use `--mirrored` (or the checkbox) to flip the frames.
 
+### Check against catalog stars
+
+The results above come from the footage alone. As a separate check, `--with-checks --identify` (window: untick "Footage only (no outside sources)", tick "Check against catalog stars")
+matches the stars of the footage to a star catalogue. It is off by default; with footage only the catalogue is not read. It does not change the footage-only results. It reports, in its own section:
+
+- whether the image is mirrored and which celestial pole is in view,
+- the number of matched stars and the names of the brightest ones,
+- a lens fitted from the known star directions, for every lens rule, with the miss in pixels and arcminutes,
+- the footage-only values next to the values from the stars, with the difference: pole in view, lens rule, centre, scale, pole angle from the lens axis,
+  and the latitude for a camera pointed straight up (the Dec of the lens axis).
+
+When the stars show a mirrored image and `--mirrored` was not given, the results show a warning that suggests `--mirrored`. The frames are not flipped automatically.
+
+How it works:
+
+1. **Stars of the footage.** Footage that builds up trails: the heads of every frame are turned back to one reference frame with the fitted rotation, and each star gives one cluster.
+   Footage without trails: the dots of the reference frame, followed in 8 other frames. A dot at the same pixel in half of the other frames is a fixed spot and is left out.
+2. **Four hypotheses.** North or south celestial pole, image mirrored or not. A mirror is the same as a catalogue with the right ascension negated.
+3. **Vote.** The 40 brightest stars, placed by their distance from the fitted pole and their angle around it, vote for the angle that lines them up with the catalogue stars around the pole of the hypothesis.
+   The scale of the distance from the pole is searched from 0.70 to 1.44, so a lens fit that is off still lines up.
+4. **Fit and match.** The camera attitude and the lens are fitted to the matched stars, every star is matched again, and the fit is repeated with a tighter gate (down to 2.5 px on a 1024 px grid).
+   A match must hold in the other frames as well. Footage without trails: the turn of the sky at each other frame is fitted on its own, since the time between frames need not be even.
+5. **Verdict.** The hypothesis with the most matched stars wins when it has at least 8 and at least twice as many as the next.
+   A mirrored image turns the sense of rotation around: the result also says whether the winning hypothesis fits the sense of rotation of the fit.
+
+Catalog: the Yale Bright Star Catalogue, 5th revised edition (Hoffleit, D., & Warren, W. H. (1991). *The Bright Star Catalogue* (5th rev. ed.). NASA HEASARC / CDS catalogue V/50),
+stars to V 5.5 (2,887 stars) in `data/bsc5_v55.csv`. Proper motion is applied and the positions are precessed to the current year (IAU 1976 precession; Lieske, J. H., et al. (1977). *Astronomy and Astrophysics*, 58, 1-16).
+The catalogue is in the public domain.
+
 ### How firmly the footage fixes the latitude
 
 The ± of the latitude covers only the resampling of the star pairs. Two more checks are shown:
@@ -225,7 +254,7 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
 star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                           [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS]
-                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
+                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--footage-only|--with-checks] [--identify]
 ```
 
 | Option | Meaning |
@@ -237,6 +266,8 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--step` | Frame gap of the head pairs. Default: the largest gap up to 5 with gap x (median star motion per frame) under half the pair distance. |
 | `--lens` | Lens rule: `equidistant`, `equisolid`, `stereographic`, `orthographic`, `rectilinear`, `polynomial` or `brown`. Default `auto` (see Camera models). |
 | `--mirrored` | The footage is mirrored left to right (some all-sky cameras save the sky as seen from below). Every frame is flipped first. |
+| `--footage-only`, `--with-checks` | Footage only, no outside sources (the default), or allow checks against outside sources. The footage-only results are the same either way. |
+| `--identify` | With `--with-checks`: check against catalog stars (see Check against catalog stars). |
 | `--dec-top` | Declination at the top of the layouts. Default: the top of the covered sky, rounded up to 10 deg. |
 | `--fov`, `--center` | Photo mode, fisheye: field across the shorter side of the frame, and the lens centre in pixels. |
 | `--credit` | Footage credit printed in the report. |
@@ -444,6 +475,8 @@ a synthetic 360 video fitted back to its pole and latitude, a synthetic fisheye 
 a synthetic photo fitted back to its pole,
 the slope of a fixed sky (about 0) and of a drifting sky (about 0.25), the control skies of a northern sky on a wide frame
 (one rotation fits at every gap), and the NumPy random generator.
+The star check is tested on synthetic footage of catalogue stars: both poles, mirrored and not, several lens rules, with and without trails;
+each gives back the right pole and mirror and a lens miss under 1 px.
 
 Screenshots of the window, rendered offscreen:
 
