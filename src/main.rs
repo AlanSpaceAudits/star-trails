@@ -13,7 +13,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                              [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
@@ -33,6 +33,7 @@ Usage:
   --frames: use only frames A to B (counted from 1).
   --center-from: fisheye lens centre: fit (default, started at the image circle) or circle (held on the image circle).
   --interval: seconds between frames; holds the turn per frame at 360 deg x interval / 86,164.1 s.
+  --height: camera height above a sea or flat-plain horizon in metres (horizon dip 1.76 arcmin x sqrt(h)).
   --details: also print the technical extras of each section.
   --mirrored: the footage is mirrored left to right; flip every frame first.
   --footage-only (default): nothing but the pixels is used. --with-checks: also read what the files say (EXIF, video
@@ -101,6 +102,7 @@ fn cli(a: &[String]) -> Result<(), String> {
                         "credit" => o.credit = v,
                         "lens" => o.lens = if v.eq_ignore_ascii_case("auto") { None } else { Some(v.parse::<Lens>()?) },
                         "dec-top" => o.dec_top = Some(num(&v)?),
+                        "height" => o.height = Some(num(&v)?).filter(|x| *x >= 0.0).map(Some).ok_or("--height: metres, 0 or more")?,
                         "mask" => o.masks.extend(star_trails::pipeline::parse_masks(&v)?),
                         "frames" => o.frames = star_trails::pipeline::parse_range(&v)?,
                         "lensfun" => o.lensfun = Some(PathBuf::from(v)),

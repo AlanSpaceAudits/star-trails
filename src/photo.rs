@@ -16,6 +16,8 @@ pub struct PhotoFit {
     pub w: f64,
     pub points: usize,
     pub lens_from: String,
+    /// Lens image circle (cx, cy, r) in pixels, when one was found.
+    pub circle: Option<(f64, f64, f64)>,
     pub cost: f64,
     #[serde(skip)]
     pub resid_deg: Vec<f64>,
@@ -119,7 +121,7 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
     if equirect {
         return Ok((vec![fit_cam(&cand, Cam::Equirect(Equirect { w, h }), PI, "360 frame".to_string(), half_side)?], 0));
     }
-    let circle = crate::track::find_circle(gray, w, h).map(|c| (c.cx, c.cy, c.r)).or_else(|| image_circle(gray, w, h));
+    let circle = crate::track::find_circle(gray, w, h).map(|c| (c.cx, c.cy, c.r)).or_else(|| image_circle(gray, w, h)).or_else(|| crate::twopole::outer_circle(gray, w, h));
     let (cx, cy, c_from) = match (center, circle) {
         (Some(c), _) => (c.0, c.1, "centre given".to_string()),
         (None, Some((x, y, _))) => (x, y, format!("centre of the image circle ({x:.1}, {y:.1})")),
@@ -137,7 +139,7 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
             };
             let cam = Fisheye { cx, cy, k, model: l };
             let lim = cam.theta_at((w as f64).hypot(h as f64) / 2.0).min(PI / 2.0 * 1.02);
-            fit_cam(&cand, Cam::Fisheye(cam), lim, format!("{} lens; {c_from}; {k_from}", l.name()), half_side)
+            fit_cam(&cand, Cam::Fisheye(cam), lim, format!("{} lens; {c_from}; {k_from}", l.name()), half_side).map(|f| PhotoFit { circle, ..f })
         })
         .collect::<Result<_, _>>()?;
     let best = (0..fits.len()).min_by(|&a, &b| fits[a].median_deg.total_cmp(&fits[b].median_deg)).unwrap();
@@ -205,6 +207,7 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half
         w: r.x[1],
         points: pts.len(),
         lens_from,
+        circle: None,
         cost,
         median_deg: percentile(&e, 50.0),
         p75_deg: percentile(&e, 75.0),
@@ -215,10 +218,10 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half
     })
 }
 
-const OPTS: lm::Opts = lm::Opts { soft_l1: Some(0.1), jac_scale: false };
+pub const OPTS: lm::Opts = lm::Opts { soft_l1: Some(0.1), jac_scale: false };
 
 /// Sine of the angle between each measured streak direction and the direction predicted for the axis (u, w).
-fn residuals(pts: &[(f64, f64, f64)], cam: &Cam, q: &[f64]) -> Vec<f64> {
+pub fn residuals(pts: &[(f64, f64, f64)], cam: &Cam, q: &[f64]) -> Vec<f64> {
     let wrap = match cam {
         Cam::Equirect(e) => e.w as f64,
         _ => 0.0,

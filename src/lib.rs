@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 pub mod camera;
 pub mod imgproc;
 pub mod lm;
@@ -12,3 +13,5 @@ pub mod results;
 pub mod playback;
 pub mod metadata;
 pub mod lensdb;
+pub mod twopole;
+pub mod horizon;

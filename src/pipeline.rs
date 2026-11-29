@@ -78,6 +78,8 @@ pub struct Opts {
     pub focal: Option<f64>,
     pub lens_from_db: bool,
     pub interval_from_metadata: bool,
+    /// Camera height above a sea or flat-plain horizon, metres (horizon dip).
+    pub height: Option<f64>,
     pub credit: String,
     /// Check against catalog stars (video only, needs `with_checks`). It never changes the footage-only results.
     pub identify: bool,
@@ -85,7 +87,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
     }
 }
 
@@ -186,6 +188,10 @@ pub struct Analysis {
     pub lens_check: Option<LensDbResult>,
     /// Stars identified against the catalogue: mirrored or not, which pole, and a lens from the star directions.
     pub starid: Option<crate::starid::StarId>,
+    /// Both ends of the axis.
+    pub two_pole: Option<crate::twopole::TwoPole>,
+    /// The horizon found in the footage.
+    pub horizon: Option<crate::horizon::Horizon>,
 }
 
 /// The lens database check and, with --lens-from-db, the fit with the lens held to it.
@@ -491,6 +497,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut lat_checks = LatChecks::default();
     let mut lens_check: Option<LensDbResult> = None;
     let mut static_boxes: Vec<[u32; 4]> = vec![];
+    let mut split_src: Option<(Vec<[f64; 4]>, Model, Vec<f64>)> = None;
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
         LensRow { model: l, params: 3 + l.extra(), median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
@@ -629,6 +636,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             lens_check = Some(res);
         }
         let r = (full, t.s, Some(t.a));
+        split_src = Some((pr.clone(), model, t.q.clone()));
         gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side, d.step));
         masked_heads = sc.masked_heads;
         // caption regions for OCR: groups of fixed-spot cells, padded, in frame pixels
@@ -667,8 +675,9 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     // edge of the covered sky: the image circle, the frame corners for a wide frame, else half the shorter side
     let lim = match cam {
         Cam::Fisheye(f) => {
-            let r = match (circle_full, w.max(h) as f64 / w.min(h) as f64 > 1.2) {
-                (Some(c), _) => c.r,
+            let photo_r = photo.as_ref().and_then(|p| p.circle).map(|c| c.2);
+            let r = match (circle_full.map(|c| c.r).or(photo_r), w.max(h) as f64 / w.min(h) as f64 > 1.2) {
+                (Some(r), _) => r,
                 (None, true) => [(0.0, 0.0), (w as f64, 0.0), (0.0, h as f64), (w as f64, h as f64)].iter().map(|p| (p.0 - f.cx).hypot(p.1 - f.cy)).fold(0.0, f64::max),
                 (None, false) => w.min(h) as f64 / 2.0,
             };
@@ -681,6 +690,22 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         sky.dec_top = t;
     }
     let lat_est = Some(LatEstimate::new(s, sky.south, &boot, boot_method));
+    // both ends of the axis: the far end near the covered sky turns on the two-pole layout and the split fit
+    let field_known = photo.as_ref().is_none_or(|p| p.circle.is_some() || o.fov.is_some());
+    let mut two_pole = crate::twopole::ends(&cam, &sky, w, h, field_known, sky::lat_from_axis(s));
+    if two_pole.active {
+        if o.dec_top.is_none() {
+            sky.dec_top = 90.0;
+        }
+        two_pole.split = match (&split_src, &photo) {
+            (Some((pr, m, q)), _) => crate::twopole::split_track(pr, *m, q, sky.pole, sky.south),
+            (None, Some(p)) => crate::twopole::split_photo(p, sky.pole, sky.south),
+            _ => None,
+        };
+        if let Some(sp) = &two_pole.split {
+            two_pole.equator = sp.mean_deg.abs() < crate::twopole::EQUATOR_DEG;
+        }
+    }
     if let Some(e) = &lat_est {
         let sign = if e.deg < 0.0 { -1.0 } else { 1.0 };
         for r in lat_checks.rules.iter_mut() {
@@ -722,12 +747,15 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             why.push(format!("the {} lens rule cannot reach the horizon", f.model.name()));
         } else if f.model == Lens::Stereographic {
             why.push("the stereographic rule maps every circle on the sky to a circle in the image, so the star motion fits many pole angles and scales equally well".to_string());
-        } else if field < 120.0 {
+        } else if field.abs() < 120.0 {
             why.push(format!("the field across the frame is {field:.0}°, under 120°"));
         }
         let (px, py, _) = f.pix(sky.pole);
         let edge = 0.05 * w.min(h) as f64;
-        if px < edge || py < edge || px > w as f64 - edge || py > h as f64 - edge {
+        if !field_known {
+            why.push("the lens field is not measured: no image circle was found and no --fov was given".to_string());
+        }
+        if !two_pole.active && (px < edge || py < edge || px > w as f64 - edge || py > h as f64 - edge) {
             why.push("the pole lies at the edge of the frame".to_string());
         }
         let rule_spread = lat_checks.rule_range.map_or(0.0, |(a, b)| b - a);
@@ -743,7 +771,8 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
     }
     // turn per frame about the visible pole: the hour angle of the control stars grows by this much per frame
-    let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, sky.pole).signum();
+    let vis_pole = sky.pole;
+    let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, vis_pole).signum();
     let gaps = gap_input.map(|(model, q, dcam, rate, side, step)| {
         progress("rotation test: long frame gaps", 0.6);
         let nfr = frames.len();
@@ -781,6 +810,30 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
     };
     let (sw, sh) = (src_img.width() as usize, src_img.height() as usize);
+    // horizon: the lower edge of the sky that carries trails gives the zenith
+    progress("horizon: lower edge of the sky with trails", 0.68);
+    let horizon = if field_known {
+        let fsc = sw as f64 / w as f64;
+        let circ = circle_full.map(|c| (c.cx, c.cy, c.r)).or(photo.as_ref().and_then(|p| p.circle));
+        let masks = o.masks.clone();
+        let valid = move |x: f64, y: f64| -> bool {
+            let (fx, fy) = (x / fsc, y / fsc);
+            if circ.is_some_and(|(cx, cy, r)| (fx - cx).hypot(fy - cy) > 0.97 * r) || masks.iter().any(|m| fx >= m[0] && fx < m[0] + m[2] && fy >= m[1] && fy < m[1] + m[3]) {
+                return false;
+            }
+            match src_cam {
+                Cam::Fisheye(f) => f.theta_at((x - f.cx).hypot(y - f.cy)) <= lim * 0.99,
+                Cam::Equirect(_) => true,
+            }
+        };
+        let fit = crate::horizon::Fit { cam: &src_cam, pole: sky.pole, south: sky.south, boot_axes: &boot, lat_camera_up: lat_est.as_ref().map(|e| e.deg) };
+        crate::horizon::measure(&src_gray, sw, sh, &fit, &valid, o.height)
+    } else {
+        None
+    };
+    if let Some(hz) = horizon.as_ref().filter(|h| h.good() && o.lat.is_none()) {
+        crate::horizon::set_zenith(&mut sky, hz.zenith);
+    }
     progress("reprojecting: 360 frame and declination layout", 0.7);
     let (ow, oh) = o.size;
     let (pano, cel) = rayon::join(|| sky::render(&src_img, &src_cam, &sky, ow, oh, false), || sky::render(&src_img, &src_cam, &sky, ow, oh, true));
@@ -791,17 +844,34 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     }
     let input_img = if built { load_rgb_m(&frames[view_frame], o.mirrored)? } else { src_img.clone() };
     let mut input_circles = input_img.clone();
-    sky::circles_input(&mut input_circles, &cam, &sky);
     let mut pano_circles = pano.clone();
-    sky::circles_pano(&mut pano_circles, &sky);
     let mut cel_circles = cel.clone();
-    sky::circles_cel(&mut cel_circles, &sky);
+    if two_pole.active {
+        crate::twopole::circles_input(&mut input_circles, &cam, &sky);
+        crate::twopole::circles_pano(&mut pano_circles, &sky);
+        crate::twopole::circles_cel(&mut cel_circles, &sky);
+    } else {
+        sky::circles_input(&mut input_circles, &cam, &sky);
+        sky::circles_pano(&mut pano_circles, &sky);
+        sky::circles_cel(&mut cel_circles, &sky);
+    }
+    if let Some(hz) = &horizon {
+        crate::horizon::draw_input(&mut input_circles, &cam, lim, hz);
+        crate::horizon::draw_pano(&mut pano_circles, &sky, hz);
+    }
     let (stack, stack_circles) = match stack {
         Some((_, rgb)) => {
             let f = rgb.width() as f64 / w as f64;
             let c = scale_cam(&cam, f, rgb.width() as usize, rgb.height() as usize);
             let mut sc = rgb.clone();
-            sky::circles_input(&mut sc, &c, &sky);
+            if let Some(hz) = &horizon {
+                crate::horizon::draw_input(&mut sc, &c, lim, hz);
+            }
+            if two_pole.active {
+                crate::twopole::circles_input(&mut sc, &c, &sky);
+            } else {
+                sky::circles_input(&mut sc, &c, &sky);
+            }
             (Some(rgb), Some(sc))
         }
         None => (None, None),
@@ -992,6 +1062,8 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         metadata,
         lens_check,
         starid: None,
+        two_pole: Some(two_pole),
+        horizon,
     })
 }
 
@@ -1081,6 +1153,8 @@ impl Analysis {
             "center_on_circle": self.center_on_circle,
             "frames_drop_rules": self.drop_rules,
             "latitude_checks": self.lat,
+            "two_pole": self.two_pole,
+            "horizon": self.horizon,
             "frames_used": self.used.iter().filter(|u| **u).count(),
             "frames_dropped": self.used.iter().filter(|u| !**u).count(),
             "frame_range": self.range_note,

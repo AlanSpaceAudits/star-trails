@@ -437,7 +437,18 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             lr.push(("Difference".into(), vec![d(deg(diff.abs(), 3)), t(" = "), d(format!("{} km", num(diff.abs() * KM_PER_DEG, 1))), t(" (1° = 111.2 km)")]));
         }
         lr.push(("Zenith used".into(), vec![t(a.sky.zenith_from.clone())]));
-        if let Some(why) = &nm {
+        let hz = a.horizon.as_ref().filter(|h| h.good());
+        // the horizon latitude goes through the same quality gate as the fit
+        let fit_bad = nm.as_ref().is_some_and(|w| w.starts_with("the fit is not good enough"));
+        if let (Some(why), Some(hz), false) = (&nm, hz, fit_bad) {
+            blocks.push(Block::Rows(vec![(
+                "Latitude from the horizon".into(),
+                vec![d(crate::horizon::lat_text(hz.lat_deg, hz.sign_known, 3)), t(" ± "), d(deg(hz.lat_sd_deg, 3)), t(" (see Horizon)")],
+            )]));
+            blocks.push(Block::Sentence(vec![t(format!("The camera-up rule (90° − pole angle) does not apply here: {why}."))]));
+            lr[0].0 = "If the camera pointed straight up".into();
+            details.push(Block::Rows(lr));
+        } else if let Some(why) = &nm {
             if why.starts_with("the fit is not good enough") {
                 blocks.push(Block::Sentence(vec![d(format!("Latitude: not measurable: {why}."))]));
             } else {
@@ -490,6 +501,14 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         blocks,
         details,
     });
+    // horizon and two-pole latitudes stand on the same fit: shown only when it passes the quality gate
+    let fit_ok = !a.lat.not_measurable.as_ref().is_some_and(|w| w.starts_with("the fit is not good enough"));
+    if let Some(sec) = crate::horizon::section(a).filter(|_| fit_ok) {
+        out.push(sec);
+    }
+    if let Some(sec) = crate::twopole::section(a).filter(|_| fit_ok && a.two_pole.as_ref().is_some_and(|t| t.active || t.off_reason.is_some())) {
+        out.push(sec);
+    }
 
     // 5. rotation test
     if let Some(gt) = &a.gaps {
@@ -661,7 +680,9 @@ pub fn verdict(a: &Analysis) -> Spans {
         vec![t("The trail slope is closer to the drifting sky than to the fixed sky. ")]
     };
     o.extend([t("Slope "), m(format!("{}°/°", num(r, 4))), t(" against "), (format!("{}°/°", num(f, 4)), Src::Fixed), t(" for the fixed sky and "), (format!("{}°/°", num(dr, 4)), Src::Drift), t(" for the drifting sky.")]);
-    if a.lat.not_measurable.is_some() {
+    if let (Some(_), Some(hz)) = (&a.lat.not_measurable, a.horizon.as_ref().filter(|h| h.good())) {
+        o.extend([t(" Latitude from the horizon: "), d(crate::horizon::lat_text(hz.lat_deg, hz.sign_known, 2)), t(".")]);
+    } else if a.lat.not_measurable.is_some() {
         o.extend([t(" "), d("Latitude: not measurable.")]);
     } else if let Some(wn) = &a.lat.warning {
         o.extend([t(" "), d(wn.clone())]);

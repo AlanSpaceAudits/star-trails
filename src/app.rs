@@ -212,6 +212,7 @@ impl App {
             lens_from_db: !self.footage_only && self.lens_from_db,
             interval_from_metadata: !self.footage_only && self.interval_from_metadata,
             identify: !self.footage_only && self.identify,
+            height: None,
             interval: num(&self.interval, "interval")?.filter(|x| *x > 0.0),
             credit: self.credit.clone(),
             ..Opts::default()
