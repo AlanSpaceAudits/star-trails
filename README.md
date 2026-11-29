@@ -83,17 +83,17 @@ star-trails analyze my_frames/ --lat -29.26 --out results/     # also compare wi
 | Measurement | Result |
 |---|---|
 | Star-head pairs fitted | 47,646 (mutual matches that continue with the same motion; 47,195 kept in the refit) |
-| Lens picked by the stars | equisolid (median miss 0.21 px; polynomial 0.21 with two more parameters, equidistant 0.47, brown 0.66, orthographic 0.68, stereographic 0.98) |
-| Pole from the lens axis | 61.35°. The latitude is not used in the fit. |
-| **Latitude from the stars** (camera pointed straight up) | **28.65° S ± 0.02°** (1 sd, 50 resamples of the pairs). La Silla is at 29.26° S: 0.61° apart, about 68 km. The optional catalog-star check puts the lens axis at 28.60° S, so the difference is the tilt of the camera, not the method. |
-| One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.38 / 1.11 px |
+| Lens picked by the stars | polynomial (median miss 0.209 px; equisolid 0.211, equidistant 0.47, brown 0.66, orthographic 0.68, stereographic 0.98; the information criterion keeps the two extra parameters) |
+| Pole from the lens axis | 61.36°. The latitude is not used in the fit. |
+| **Latitude from the stars** (camera pointed straight up) | **28.64° S ± 0.02°** (resampling and the method choices). La Silla is at 29.26° S: 0.62° apart, about 69 km. The optional catalog-star check puts the lens axis at 28.60° S, so the difference is the tilt of the camera, not the method. |
+| One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.29 / 0.55 px |
 | Same test, simulated fixed sky | 0.00 / 0.00 / 0.00 px |
-| Same test, simulated drifting sky | 1.62 / 9.27 / 22.8 px (58% of stars found at 90 frames) |
+| Same test, simulated drifting sky | 1.38 / 9.28 / 17.4 px (90% of stars found at 90 frames; only stars inside the frame are tried) |
 | Trail slope, real trails (median) | 0.005° of declination per degree turned |
 | Trail slope, simulated fixed sky | 0.000 |
 | Trail slope, simulated drifting sky | 0.246 |
 
-The real trails measure like the fixed sky, 45 times below the drifting sky.
+The real trails measure like the fixed sky, 50 times below the drifting sky.
 
 ## How it works
 
