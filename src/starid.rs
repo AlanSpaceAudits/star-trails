@@ -359,6 +359,7 @@ pub fn observed(inp: &Input) -> Vec<ObsStar> {
 
 /// Star dots of one high-pass frame: above a noise threshold, split into blobs (detection grid).
 fn dots(g: &[u8], w: usize, h: usize, side: f64) -> Vec<(f64, f64)> {
+    let g = &crate::imgproc::median3(g, w, h)[..];
     let u = side / 1024.0;
     let mut v: Vec<f64> = g.iter().step_by(7).map(|&x| x as f64).collect();
     v.sort_by(|a, b| a.total_cmp(b));

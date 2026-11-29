@@ -415,3 +415,41 @@ mod tests {
         assert!((percentile(&[1.0, 2.0, 3.0, 4.0], 60.0) - 2.8).abs() < 1e-12);
     }
 }
+
+/// Median of the 3 x 3 neighbourhood of pixel (x, y) (edges clamped).
+pub fn median3_at(g: &[u8], w: usize, h: usize, x: usize, y: usize) -> u8 {
+    let mut v = [0u8; 9];
+    let mut n = 0;
+    for dy in -1i64..=1 {
+        for dx in -1i64..=1 {
+            let xx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
+            let yy = (y as i64 + dy).clamp(0, h as i64 - 1) as usize;
+            v[n] = g[yy * w + xx];
+            n += 1;
+        }
+    }
+    v.sort_unstable();
+    v[4]
+}
+
+/// 3 x 3 median filter (hot pixels and single-pixel noise out before dots are found; Kapali et al., 2025, Sec. 4.2.1).
+pub fn median3(g: &[u8], w: usize, h: usize) -> Vec<u8> {
+    use rayon::prelude::*;
+    (0..w * h).into_par_iter().map(|i| median3_at(g, w, h, i % w, i / w)).collect()
+}
+
+#[cfg(test)]
+mod median_tests {
+    #[test]
+    fn median_removes_a_hot_pixel_keeps_a_star() {
+        let (w, h) = (9, 9);
+        let mut g = vec![10u8; w * h];
+        g[2 * w + 2] = 250; // hot pixel
+        for (x, y) in [(5, 5), (6, 5), (5, 6), (6, 6), (4, 5), (5, 4)] {
+            g[y * w + x] = 200; // a star of several pixels
+        }
+        let m = super::median3(&g, w, h);
+        assert_eq!(m[2 * w + 2], 10);
+        assert_eq!(m[5 * w + 5], 200);
+    }
+}

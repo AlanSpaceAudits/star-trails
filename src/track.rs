@@ -181,7 +181,16 @@ fn frame_stat(g: &[u8], hp: &[u8], prev_hp: Option<&[u8]>, w: usize, h: usize) -
             }
         }
     }
-    let mask: Vec<bool> = (0..w * h).map(|i| hp[i] > 20 && ((i % w) as f64 - cx).hypot((i / w) as f64 - cy) < r).collect();
+    // dots after a 3 x 3 median (hot pixels out): only at pixels above the threshold, where the high-pass is not clipped,
+    // so hp of the median image = median - (g - hp)
+    let mask: Vec<bool> = (0..w * h)
+        .map(|i| {
+            hp[i] > 20 && ((i % w) as f64 - cx).hypot((i / w) as f64 - cy) < r && {
+                let m = crate::imgproc::median3_at(g, w, h, i % w, i / w) as i32;
+                m - (g[i] as i32 - hp[i] as i32) > 20
+            }
+        })
+        .collect();
     let stars = components(&mask, w, h).iter().filter(|c| c.0 >= 2 && c.0 <= 40).count() as f64;
     let (mut rise, mut fall) = (0.0, 0.0);
     if let Some(p) = prev_hp {
