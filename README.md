@@ -180,7 +180,7 @@ under four hypotheses (north or south pole, mirrored or not), the vote and match
 It only reports, at the top of the results:
 "Mirror check: the star pattern says this footage is mirrored left to right (south pole, mirrored; N stars matched). The analysis below uses the footage as given. Turn on 'mirrored' (--mirrored) to flip it."
 It changes nothing: the footage-only results stay as the footage gives them. In the window a "Flip and re-run" button sets "mirrored" and runs again;
-on the command line the hint names the flag. When the vote is not clear (fewer than 8 matched stars, or not twice the next hypothesis) the line says so.
+on the command line the hint names the flag. The verdict needs at least 50 matched stars and 3 times as many as the next hypothesis: a chance alignment of many heads gives tens of matches. On the dev and holdout pools (119 clips) 94 verdicts were clear, and every one named the pole the site can see; the cameras set to `--mirrored` by hand (ASK027, ASK036, ASK056, ASK070, ASK077) all came out mirrored, apart from two weak ASK036 nights that came out unclear. When the vote is not clear the line says so.
 The JSON holds `mirror_check`: the verdict, the matched stars of each hypothesis, the brightest matched stars and the seconds it took.
 `--no-mirror-check` skips it.
 

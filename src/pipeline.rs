@@ -485,12 +485,21 @@ pub struct MirrorCheck {
     pub seconds: f64,
 }
 
+/// A mirror verdict is clear when the best hypothesis matches at least 50 stars and 3 times as many as the next: a
+/// chance alignment of many heads gives tens of matches (on the dev pool such weak "clear" votes named a pole the site
+/// cannot see; every vote that passes this rule named the right one).
+pub fn mirror_clear(matched: &[usize]) -> bool {
+    let mut v = matched.to_vec();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v.first().is_some_and(|&b| b >= 50 && b >= 3 * v.get(1).copied().unwrap_or(0).max(1))
+}
+
 impl MirrorCheck {
     fn of(sid: Option<crate::starid::StarId>) -> MirrorCheck {
         match sid {
             Some(s) => MirrorCheck {
                 ran: true,
-                clear: s.clear,
+                clear: s.clear && mirror_clear(&s.hypotheses.iter().map(|h| h.matched).collect::<Vec<_>>()),
                 mirrored: s.mirrored,
                 south: Some(s.south),
                 verdict: s.verdict.clone(),

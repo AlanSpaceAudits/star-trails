@@ -209,3 +209,11 @@ fn batch_flags_nights_that_disagree() {
     let (lines, flag) = batch_summary(&[row("a", Some(43.7)), row("b", Some(53.5))]);
     assert!(flag && lines.iter().any(|l| l.contains("9.80° apart")), "{lines:?}");
 }
+
+#[test]
+fn mirror_verdict_needs_a_clear_margin() {
+    use star_trails::pipeline::mirror_clear;
+    assert!(mirror_clear(&[57, 39, 55, 575]));
+    assert!(!mirror_clear(&[32, 11, 9, 8])); // too few stars
+    assert!(!mirror_clear(&[120, 60, 10, 5])); // under 3 times the next
+}
