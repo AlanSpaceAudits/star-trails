@@ -536,7 +536,8 @@ impl Model {
                 // full vector: cx, cy, k, the rule's extra parameters, u, w, a
                 let e = l.extra();
                 let model = l.with(&q[3..3 + e]);
-                (Cam::Fisheye(Fisheye { cx: q[0], cy: q[1], k: q[2], model }), axis(q[3 + e], q[4 + e]), q[3 + e], q[4 + e], q[5 + e])
+                // the scale enters only as |k|: a negative k is the same lens turned half a turn about its centre
+                (Cam::Fisheye(Fisheye { cx: q[0], cy: q[1], k: q[2].abs(), model }), axis(q[3 + e], q[4 + e]), q[3 + e], q[4 + e], q[5 + e])
             }
             Model::Equirect(e) => (Cam::Equirect(e), axis(q[0], q[1]), q[0], q[1], q[2]),
         }
@@ -641,6 +642,18 @@ pub fn fit_from(p: &[[f64; 4]], m: Model, starts: &[Vec<f64>]) -> Result<TrackFi
 }
 
 /// soft_l1 fits from each start (full parameter vectors) with the held parameters fixed; the lowest cost wins.
+/// A fisheye fit is kept only with its centre within one span of the pairs' extent and k between 0.02 and 20 spans.
+fn sane(m: Model, x: &[f64], p: &[[f64; 4]]) -> bool {
+    let Model::Fisheye(_) = m else { return true };
+    let (mut x0, mut x1, mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for q in p {
+        (x0, x1, y0, y1) = (x0.min(q[0]), x1.max(q[0]), y0.min(q[1]), y1.max(q[1]));
+    }
+    let span = (x1 - x0).max(y1 - y0).max(1.0);
+    let k = x[2].abs();
+    x[0] > x0 - span && x[0] < x1 + span && x[1] > y0 - span && x[1] < y1 + span && k > 0.02 * span && k < 20.0 * span && x.iter().all(|v| v.is_finite())
+}
+
 pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Result<TrackFit, String> {
     if p.len() < 20 {
         return Err(format!("only {} head pairs were found; the fit needs at least 20", p.len()));
@@ -655,7 +668,7 @@ pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Re
             let r = lm::solve_opts(f, &q0, OPTS);
             (lm::robust_cost(&r.fun, &OPTS), hold.expand(m, x0, &free, &r.x), r)
         })
-        .filter(|(c, _, _)| c.is_finite())
+        .filter(|(c, x, _)| c.is_finite() && sane(m, x, p))
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .ok_or("the fit did not converge")?;
     // mismatched pairs still pull a soft-L1 fit (they move the pole away from the equator): fit again twice on the
@@ -674,9 +687,13 @@ pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Re
         let q0: Vec<f64> = free.iter().map(|&i| x0[i]).collect();
         let r2 = lm::solve_opts(f, &q0, OPTS);
         nfev += r2.nfev;
-        if r2.x.iter().all(|v| v.is_finite()) {
-            x = hold.expand(m, &x0, &free, &r2.x);
+        let x2 = hold.expand(m, &x0, &free, &r2.x);
+        if sane(m, &x2, p) {
+            x = x2;
         }
+    }
+    if let Model::Fisheye(_) = m {
+        x[2] = x[2].abs();
     }
     let fun = residuals(&x, p, m);
     let cost = if inliers == p.len() { cost } else { lm::robust_cost(&fun, &OPTS) };
@@ -767,12 +784,31 @@ pub struct LensFit {
 /// +0.2 and -0.2 rad. `only`: that rule (and the equidistant one it starts from); None: all of them, and the pick is
 /// the lowest median miss with each extra lens parameter asked to lower it by 5 %. Returns the fits and the pick.
 pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle: Option<(f64, f64, f64)>, hold: Hold) -> Result<(Vec<LensFit>, usize), String> {
-    let eqd = fit_circle(p, w, h, Model::Fisheye(Lens::Equidistant), circle, hold)?;
+    let eqd_r = fit_circle(p, w, h, Model::Fisheye(Lens::Equidistant), circle, hold);
     let half = circle.map_or(w.min(h) as f64 / 2.0, |c| c.2);
     let models: Vec<Lens> = match only {
         None => Lens::ALL.to_vec(),
         Some(l) if l.same_rule(Lens::Equidistant) => vec![Lens::Equidistant],
         Some(l) => vec![Lens::Equidistant, l],
+    };
+    // without an equidistant fit to start from, every rule runs its own grid of starts
+    let eqd = match eqd_r {
+        Ok(e) => e,
+        Err(_) => {
+            let fits: Vec<LensFit> = models
+                .par_iter()
+                .filter_map(|&l| fit_circle(p, w, h, Model::Fisheye(l), circle, hold).ok().map(|f| (l, f)))
+                .map(|(l, f)| LensFit { model: match f.cam { Cam::Fisheye(c) => c.model, _ => l }, fit: f, by_radius: vec![None; 16] })
+                .collect();
+            if fits.is_empty() {
+                return Err("no lens rule gave a fit".into());
+            }
+            let best = match only {
+                Some(l) => fits.iter().position(|f| f.model.same_rule(l)).ok_or("the chosen lens rule gave no fit")?,
+                None => (0..fits.len()).min_by(|&a, &b| fits[a].score().total_cmp(&fits[b].score())).unwrap(),
+            };
+            return Ok((fits, best));
+        }
     };
     let Cam::Fisheye(c0) = eqd.cam else { unreachable!() };
     let r_in: Vec<f64> = p.iter().map(|t| (t[0] - c0.cx).hypot(t[1] - c0.cy)).collect();
@@ -818,9 +854,13 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle
             Ok(LensFit { model, fit: f, by_radius })
         })
         .collect();
-    let out: Vec<LensFit> = fits.into_iter().collect::<Result<_, _>>()?;
+    // a rule with no sane fit is left out; the others still compare
+    let out: Vec<LensFit> = fits.into_iter().filter_map(|f| f.ok()).collect();
+    if out.is_empty() {
+        return Err("no lens rule gave a fit".into());
+    }
     let best = match only {
-        Some(l) => out.iter().position(|f| f.model.same_rule(l)).unwrap(),
+        Some(l) => out.iter().position(|f| f.model.same_rule(l)).ok_or("the chosen lens rule gave no fit")?,
         None => (0..out.len()).min_by(|&a, &b| out[a].score().total_cmp(&out[b].score())).unwrap(),
     };
     Ok((out, best))
