@@ -240,10 +240,10 @@ fn cli(a: &[String]) -> Result<(), String> {
                 }
                 let (lines, flag) = batch_summary(&rows, &held, best);
                 std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-                let mut csv = String::from("clip,lens,latitude_deg,plus_minus_deg,pairs,median_miss_px,pole_x,pole_y,pole_spread_px,not_measurable\n");
+                let mut csv = String::from("clip,lens,latitude_deg,plus_minus_deg,pairs,median_miss_px,pole_x,pole_y,pole_spread_px,catalog_mean_miss_px,not_measurable\n");
                 let line = |r: &BatchRow, lens: &str| {
                     format!(
-                        "{},{lens},{},{},{},{},{},{},{},\"{}\"\n",
+                        "{},{lens},{},{},{},{},{},{},{},{},\"{}\"\n",
                         r.clip,
                         r.lat.map_or(String::new(), |l| format!("{l:.3}")),
                         r.pm.map_or(String::new(), |p| format!("{p:.3}")),
@@ -252,6 +252,7 @@ fn cli(a: &[String]) -> Result<(), String> {
                         r.pole_px.map_or(String::new(), |p| format!("{:.1}", p.0)),
                         r.pole_px.map_or(String::new(), |p| format!("{:.1}", p.1)),
                         r.pole_sd.map_or(String::new(), |p| format!("{p:.2}")),
+                        r.catalog_mean_px.map_or(String::new(), |p| format!("{p:.2}")),
                         r.why.replace('"', "'")
                     )
                 };

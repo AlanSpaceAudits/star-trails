@@ -572,7 +572,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         details.push(Block::Rows(vec![
             ("Axis angles u, w".into(), vec![d(format!("{} rad, {} rad", num(tr.u, 5), num(tr.w, 5)))]),
             ("Turn".into(), vec![d(format!("{} rad per {step} frames = {} per frame", num(tr.a, 6), deg((tr.a / step as f64).abs().to_degrees(), 4)))]),
-            ("Fit miss".into(), vec![d(format!("median {} px, p75 {} px, p90 {} px", num(tr.median_px, 3), num(tr.p75_px, 3), num(tr.p90_px, 3)))]),
+            ("Fit miss".into(), vec![d(format!("median {} px, mean {} px, p75 {} px, p90 {} px", num(tr.median_px, 3), num(tr.resid.iter().sum::<f64>() / tr.resid.len().max(1) as f64, 3), num(tr.p75_px, 3), num(tr.p90_px, 3)))]),
         ]));
     }
     out.push(Section {

@@ -401,6 +401,8 @@ pub struct BatchRow {
     pub miss: f64,
     pub pole_px: Option<(f64, f64)>,
     pub pole_sd: Option<f64>,
+    /// Mean miss of the matched catalog stars (px), when the catalog check ran.
+    pub catalog_mean_px: Option<f64>,
 }
 
 impl BatchRow {
@@ -415,6 +417,7 @@ impl BatchRow {
             miss: a.track.as_ref().map_or(f64::NAN, |t| t.median_px),
             pole_px: Some(a.pole_px),
             pole_sd: a.lat.pole_px_sd,
+            catalog_mean_px: a.starid.as_ref().and_then(crate::starid::mean_miss),
         }
     }
     /// Rank of a night: more pairs and a smaller miss are better; nights without a latitude come last.

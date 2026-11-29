@@ -198,7 +198,7 @@ fn explicit_kind_and_photo_pole() {
 #[test]
 fn batch_flags_nights_that_disagree() {
     use star_trails::pipeline::{batch_best, batch_summary, BatchRow};
-    let row = |c: &str, l: Option<f64>, pairs: usize, px: (f64, f64)| BatchRow { clip: c.into(), lat: l, pm: Some(0.2), why: if l.is_none() { "the fit is not good enough".into() } else { String::new() }, pairs, miss: 0.4, pole_px: Some(px), pole_sd: Some(0.5) };
+    let row = |c: &str, l: Option<f64>, pairs: usize, px: (f64, f64)| BatchRow { clip: c.into(), lat: l, pm: Some(0.2), why: if l.is_none() { "the fit is not good enough".into() } else { String::new() }, pairs, miss: 0.4, pole_px: Some(px), pole_sd: Some(0.5), catalog_mean_px: None };
     let free = vec![row("a", Some(49.1), 9000, (100.0, 100.0)), row("b", Some(49.6), 4000, (100.5, 100.2)), row("c", None, 300, (90.0, 90.0))];
     let best = batch_best(&free);
     assert_eq!(best, Some(0));

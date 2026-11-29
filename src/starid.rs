@@ -617,6 +617,11 @@ pub struct MatchedStar {
     pub miss_px: f64,
 }
 
+/// Mean pixel miss of the matched stars (full frame), the measure of Kapali et al. (2025, Sec. 6, Fig. 15).
+pub fn mean_miss(sid: &StarId) -> Option<f64> {
+    (!sid.matched.is_empty()).then(|| sid.matched.iter().map(|s| s.miss_px).sum::<f64>() / sid.matched.len() as f64)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct StarId {
     pub hypotheses: Vec<Hypothesis>,
@@ -1406,6 +1411,13 @@ pub fn section(a: &crate::pipeline::Analysis, sid: &StarId) -> crate::results::S
         ("Result".into(), vec![d(sid.verdict.clone())]),
         ("Stars found".into(), vec![m(format!("{} ({})", sid.stars_found, sid.stars_from))]),
         ("Brightest matched".into(), vec![d(sid.matched.iter().take(10).map(|s| s.name.clone()).collect::<Vec<_>>().join(", "))]),
+        (
+            "Mean miss".into(),
+            match mean_miss(sid) {
+                Some(mm) => vec![d(format!("{mm:.2} px")), t(format!(" over {} matched stars (the mean Euclidean error of Kapali et al., 2025, Sec. 6)", sid.matched.len()))],
+                None => vec![t("-".into())],
+            },
+        ),
     ]));
     blocks.push(Block::Table(
         vec!["quantity".into(), "footage only".into(), "catalog stars".into(), "difference".into()],
