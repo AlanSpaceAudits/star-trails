@@ -68,12 +68,14 @@ pub struct Opts {
     pub interval: Option<f64>,
     /// Flip every frame left to right before anything else.
     pub mirrored: bool,
+    /// Camera height above a sea or flat-plain horizon, metres (horizon dip).
+    pub height: Option<f64>,
     pub credit: String,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, height: None, credit: String::new() }
     }
 }
 
@@ -168,6 +170,8 @@ pub struct Analysis {
     pub mirrored: bool,
     /// Both ends of the axis.
     pub two_pole: Option<crate::twopole::TwoPole>,
+    /// The horizon found in the footage.
+    pub horizon: Option<crate::horizon::Horizon>,
 }
 
 /// Other latitudes from the same footage, to show how firmly the footage fixes it.
@@ -563,7 +567,8 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
     }
     // turn per frame about the visible pole: the hour angle of the control stars grows by this much per frame
-    let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, sky.pole).signum();
+    let vis_pole = sky.pole;
+    let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, vis_pole).signum();
     let gaps = gap_input.map(|(model, q, dcam, rate, side, step)| {
         progress("rotation test: long frame gaps", 0.6);
         let nfr = frames.len();
@@ -601,6 +606,30 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
     };
     let (sw, sh) = (src_img.width() as usize, src_img.height() as usize);
+    // horizon: the lower edge of the sky that carries trails gives the zenith
+    progress("horizon: lower edge of the sky with trails", 0.68);
+    let horizon = if field_known {
+        let fsc = sw as f64 / w as f64;
+        let circ = circle_full.map(|c| (c.cx, c.cy, c.r)).or(photo.as_ref().and_then(|p| p.circle));
+        let masks = o.masks.clone();
+        let valid = move |x: f64, y: f64| -> bool {
+            let (fx, fy) = (x / fsc, y / fsc);
+            if circ.is_some_and(|(cx, cy, r)| (fx - cx).hypot(fy - cy) > 0.97 * r) || masks.iter().any(|m| fx >= m[0] && fx < m[0] + m[2] && fy >= m[1] && fy < m[1] + m[3]) {
+                return false;
+            }
+            match src_cam {
+                Cam::Fisheye(f) => f.theta_at((x - f.cx).hypot(y - f.cy)) <= lim * 0.99,
+                Cam::Equirect(_) => true,
+            }
+        };
+        let fit = crate::horizon::Fit { cam: &src_cam, pole: sky.pole, south: sky.south, boot_axes: &boot, lat_camera_up: lat_est.as_ref().map(|e| e.deg) };
+        crate::horizon::measure(&src_gray, sw, sh, &fit, &valid, o.height)
+    } else {
+        None
+    };
+    if let Some(hz) = horizon.as_ref().filter(|h| h.good() && o.lat.is_none()) {
+        crate::horizon::set_zenith(&mut sky, hz.zenith);
+    }
     progress("reprojecting: 360 frame and declination layout", 0.7);
     let (ow, oh) = o.size;
     let (pano, cel) = rayon::join(|| sky::render(&src_img, &src_cam, &sky, ow, oh, false), || sky::render(&src_img, &src_cam, &sky, ow, oh, true));
@@ -622,11 +651,18 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         sky::circles_pano(&mut pano_circles, &sky);
         sky::circles_cel(&mut cel_circles, &sky);
     }
+    if let Some(hz) = &horizon {
+        crate::horizon::draw_input(&mut input_circles, &cam, lim, hz);
+        crate::horizon::draw_pano(&mut pano_circles, &sky, hz);
+    }
     let (stack, stack_circles) = match stack {
         Some((_, rgb)) => {
             let f = rgb.width() as f64 / w as f64;
             let c = scale_cam(&cam, f, rgb.width() as usize, rgb.height() as usize);
             let mut sc = rgb.clone();
+            if let Some(hz) = &horizon {
+                crate::horizon::draw_input(&mut sc, &c, lim, hz);
+            }
             if two_pole.active {
                 crate::twopole::circles_input(&mut sc, &c, &sky);
             } else {
@@ -709,6 +745,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         lat: lat_checks,
         mirrored: o.mirrored,
         two_pole: Some(two_pole),
+        horizon,
     })
 }
 
@@ -796,6 +833,7 @@ impl Analysis {
             "frames_drop_rules": self.drop_rules,
             "latitude_checks": self.lat,
             "two_pole": self.two_pole,
+            "horizon": self.horizon,
             "frames_used": self.used.iter().filter(|u| **u).count(),
             "frames_dropped": self.used.iter().filter(|u| !**u).count(),
             "frame_range": self.range_note,

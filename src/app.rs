@@ -184,6 +184,7 @@ impl App {
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
             center_on_circle: self.center_on_circle,
             mirrored: self.mirrored,
+            height: None,
             interval: num(&self.interval, "interval")?.filter(|x| *x > 0.0),
             credit: self.credit.clone(),
         })

@@ -195,6 +195,46 @@ For one photo the lens field must be measured (an image circle) or given (`--fov
 In a stacked photo the bright trails can hide the step at the edge of the image circle; the circle is then found from the outer edge of the lit disk.
 The JSON output holds both ends and the split fit under `two_pole`.
 
+## The horizon
+
+The camera-up rule needs a camera that points straight up. The horizon gives the zenith whatever way the camera points.
+
+1. **Sky and ground.** In the trail image, a sky pixel holds a streak that runs the way a star at that pixel moves about the fitted pole.
+   The ground holds none. The structure tensor gives the streak direction at each pixel.
+2. **Edge points.** Around a first guess of the zenith (the lens axis of a wide lens, else the image-up direction), the sky is cut into sectors of 2° of azimuth.
+   In each sector, from the bottom up, the edge point is the first place with ground for 5° below it and sky above it.
+   The bright trail pixels set its exact place. A sector gives no point where the picture ends below the sky:
+   the edge of the image circle or of the frame is never taken as horizon.
+3. **The horizon plane.** Every pair of edge points 20° or more apart gives a plane through the camera.
+   The plane with the most edge points within 0.5° of it wins; an edge point more than 1.5° below it counts against it.
+   A one-sided fit then refines it: points above the plane (hills, trees, buildings) lose weight fast, points below it slowly.
+   The search runs a second time about the zenith found. The normal of the plane is the zenith.
+4. **Tilt and latitude.** The tilt is the angle of the lens axis from the zenith, with the azimuth it leans toward.
+   The latitude is the altitude of the pole above the horizon plane: latitude = 90° − angle(zenith, north pole).
+   It does not need the camera to point up, so it also works for a normal lens aimed at the pole.
+   The spread is a bootstrap of the edge points (50 resamples) with the spread of the pole added.
+
+The Horizon section of the results gives the number of edge points, the azimuth covered by clear horizon (edge points within 1° of the plane),
+how high the terrain sits, the quality, the tilt, the latitude from the horizon and the camera-up latitude next to it.
+The input view and the 360 frame show the edge points (green on the horizon, grey raised by terrain) and the fitted horizon (magenta).
+When the clear horizon covers less than 40° of azimuth, has fewer than 15 points, holds under 40 % of the edge points up to 10° above it,
+lies more than 0.5° (RMS) off the plane, or the bootstrap spread is over 1°, the results say "Horizon: not enough clear horizon to measure the tilt".
+A clear horizon over 180° or more of azimuth, with 70 % of those edge points on it and an RMS under 0.3°, is marked high quality (sea or flat plain).
+With a good horizon and no `--lat`, the 360 frame and the
+declination layout use the zenith of the horizon. When the camera-up rule does not apply to the framing, a good horizon gives the latitude.
+
+Limits:
+
+- Terrain only raises the edge, so the plane follows the lowest edge points. Where hills, trees or buildings stand all round, the plane follows their lowest parts.
+  A sea or a flat plain all round gives a high-quality horizon.
+- Across a narrow view (a normal lens) a broad, smooth hill cannot be told from a tilted horizon.
+- The edge is found where trails reach it. Haze and extinction near the horizon thin the trails and lift the edge.
+- `--height M` gives the camera height above a sea or flat-plain horizon. The dip of the horizon, 1.76′ × √h (terrestrial refraction included), is then taken off.
+- Refraction lifts the stars near the horizon by about 34′ (Bennett 1982: R = cot(h + 7.31 / (h + 4.4)) arcminutes, h in degrees).
+  The results give its value at the altitude of the pole. It is not taken off the latitudes, so the horizon and camera-up latitudes compare on the same footing.
+
+The JSON output holds the edge points, the zenith and every number above under `horizon`.
+
 ## Download and run
 
 Download the program for your system from the Releases page:
@@ -255,7 +295,7 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
 star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                           [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS]
-                          [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
+                          [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
 ```
 
 | Option | Meaning |
@@ -275,6 +315,7 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--frames` | Use only frames A to B, counted from 1. |
 | `--center-from` | Fisheye lens centre: `fit` (default; fitted from the stars, started at the image circle) or `circle` (held on the image circle). |
 | `--interval` | Seconds between frames. Holds the turn per frame at 360° × interval / 86,164.1 s. |
+| `--height` | Camera height above a sea or flat-plain horizon, in metres. The horizon dip, 1.76′ × √h, is taken off in the horizon fit. |
 | `--video` | Also write playback videos of the three views with the circles (needs `ffmpeg`): `NAME_fisheye_play.mp4`, `NAME_360_play.mp4`, `NAME_declination_play.mp4`. |
 
 The command prints the results page (in colour in a terminal) and writes:
@@ -473,6 +514,8 @@ The tests cover the Rodrigues rotation, the camera round trips, a synthetic fish
 a synthetic 360 video fitted back to its pole and latitude, a synthetic fisheye video on the zenith that gives back its latitude (35° S),
 a synthetic photo fitted back to its pole,
 synthetic equator footage and photos (latitude 0, 5° N and 5° S, and a camera tilt of 2° toward the north pole) fitted back to both ends of the axis,
+synthetic fisheye trail images (tilts of 0, 2 and 5° in four directions, a flat horizon with three hills) and a normal lens aimed at the pole,
+fitted back to their zenith, tilt and latitude from the horizon, and a fisheye whose image circle ends above the horizon (no horizon found),
 the slope of a fixed sky (about 0) and of a drifting sky (about 0.25), the control skies of a northern sky on a wide frame
 (one rotation fits at every gap), and the NumPy random generator.
 

@@ -10,3 +10,4 @@ pub mod report;
 pub mod results;
 pub mod playback;
 pub mod twopole;
+pub mod horizon;
