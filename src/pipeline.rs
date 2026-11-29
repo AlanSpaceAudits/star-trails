@@ -912,6 +912,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     // turn per frame about the visible pole: the hour angle of the control stars grows by this much per frame
     let vis_pole = sky.pole;
     let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, vis_pole).signum();
+    let equirect_gap = matches!(cam, Cam::Equirect(_));
     let gaps = gap_input.map(|(model, q, dcam, rate, side, step)| {
         progress("rotation test: long frame gaps", 0.6);
         let nfr = frames.len();
@@ -921,9 +922,10 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let radius = 40.0 * side / 2048.0;
         let dsky = Sky::new(&dcam, s, turn, o.lat, o.pole, lim);
         let om = pole_turn(q[q.len() - 1], step as f64);
-        let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius)).collect() };
         let fac = detect.map_or(1, |d| d.factor);
         let (gw, gh) = (w / fac, h / fac);
+        let fr = (!equirect_gap).then_some((gw as f64, gh as f64));
+        let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius, fr)).collect() };
         let fixed_h = slope::track_heads_inside(&dcam, &dsky, om, nfr, 0.0, gw, gh);
         let drift_h = slope::track_heads_inside(&dcam, &dsky, om, nfr, slope::DRIFT, gw, gh);
         GapTest { gaps: g.clone(), radius_px: radius, real: run(&heads), fixed: run(&fixed_h), drift: run(&drift_h), unusable: None }

@@ -203,18 +203,19 @@ pub fn synth_layout(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64, m: us
 }
 
 /// Heads of the synthetic tracks, frame by frame, in the pixels of `cam`.
-/// Control heads for the rotation test: only stars whose whole track stays in the covered sky and inside the frame
-/// (w x h), so a star that leaves a narrow field does not count as a miss; 4,000 stars are tried.
+/// Control heads for the rotation test: each star only while it is in the covered sky and inside the frame (w x h),
+/// as a camera sees it; 2,000 stars, so a narrow frame still holds enough of them.
 pub fn track_heads_inside(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64, w: usize, h: usize) -> Vec<Vec<(f64, f64)>> {
-    let tr: Vec<Vec<(f64, f64)>> = tracks_n(cam, sky, om, nfr, drift, 4000)
-        .iter()
-        .filter(|s| s.iter().all(|p| p.2))
-        .filter_map(|s| {
-            let px: Vec<(f64, f64)> = s.iter().filter_map(|p| cam.pix(sky.cel_v(p.0, p.1.to_radians()), std::f64::consts::PI)).collect();
-            (px.len() == s.len() && px.iter().all(|q| q.0 >= 0.0 && q.1 >= 0.0 && q.0 < w as f64 && q.1 < h as f64)).then_some(px)
+    let tr = tracks_n(cam, sky, om, nfr, drift, 2000);
+    (0..nfr)
+        .map(|t| {
+            tr.iter()
+                .filter(|s| s[t].2)
+                .filter_map(|s| cam.pix(sky.cel_v(s[t].0, s[t].1.to_radians()), std::f64::consts::PI))
+                .filter(|q| q.0 >= 0.0 && q.1 >= 0.0 && q.0 < w as f64 && q.1 < h as f64)
+                .collect()
         })
-        .collect();
-    (0..nfr).map(|t| tr.iter().map(|s| s[t]).collect()).collect()
+        .collect()
 }
 
 pub fn track_heads(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> Vec<Vec<(f64, f64)>> {
@@ -276,6 +277,29 @@ pub fn run(real: &GrayF, cam: &Cam, sky: &Sky, om: f64, nfr: usize, m: usize) ->
 mod tests {
     use super::*;
     use crate::camera::{axis, Equirect, Fisheye};
+
+    #[test]
+    fn narrow_field_rotation_controls_stay_in_frame() {
+        // a 60 deg rectilinear frame, the pole 50 deg off the lens axis (outside the frame), 0.25 deg per frame
+        let (w, h) = (1024usize, 576usize);
+        let f = Fisheye { cx: 512.0, cy: 288.0, k: 512.0 / 30f64.to_radians().tan(), model: crate::camera::Lens::Rectilinear };
+        let cam = Cam::Fisheye(f);
+        let s = axis(50f64.to_radians(), 0.3);
+        let a = 0.25f64.to_radians();
+        let sky = Sky::new(&cam, s, Some(a), None, None, 89f64.to_radians());
+        let nfr = 231;
+        let fixed = track_heads_inside(&cam, &sky, a, nfr, 0.0, w, h);
+        let drift = track_heads_inside(&cam, &sky, a, nfr, DRIFT, w, h);
+        assert!(fixed[0].len() >= 30, "{} stars in the frame", fixed[0].len());
+        assert!(fixed.iter().flatten().all(|p| p.0 >= 0.0 && p.1 >= 0.0 && p.0 < w as f64 && p.1 < h as f64));
+        let fr = Some((w as f64, h as f64));
+        let m = crate::track::Model::Fisheye(crate::camera::Lens::Rectilinear);
+        let q = [f.cx, f.cy, f.k, 50f64.to_radians(), 0.3, a];
+        let fx = crate::track::gap_test(&fixed, m, &q, a, 90, 40.0 * 1024.0 / 2048.0, fr).unwrap();
+        let dr = crate::track::gap_test(&drift, m, &q, a, 90, 40.0 * 1024.0 / 2048.0, fr).unwrap();
+        assert!(fx.median_px < 0.05 && fx.matched > 0.9, "{fx:?}");
+        assert!(dr.median_px > 2.0 && dr.matched > 0.2, "{dr:?}");
+    }
 
     #[test]
     fn numpy_default_rng() {
