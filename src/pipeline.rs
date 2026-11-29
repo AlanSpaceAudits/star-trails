@@ -1108,8 +1108,9 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
     }
     if let Some(p) = &photo {
-        if p.median_deg > 5.0 {
-            fit_bad.push(format!("the streak directions miss by a median of {:.1}°, above 5°", p.median_deg));
+        // circles that do not follow the streaks: the pole is not where the trails turn
+        if p.median_deg > 2.5 {
+            fit_bad.push(format!("the streak directions miss by a median of {:.1}°, above 2.5°", p.median_deg));
         }
     }
     if let Some((a, b)) = lat_checks.rule_range {

@@ -33,14 +33,15 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Results, Input, Stack, Pano, Cel, Resid, Lens, Gaps, Slopes, Mount }
+enum Tab { Results, Input, Stack, Pano, Cel, Sphere, Resid, Lens, Gaps, Slopes, Mount }
 
-const TABS: [(Tab, &str); 10] = [
+const TABS: [(Tab, &str); 11] = [
     (Tab::Results, "Results"),
     (Tab::Input, "Input + circles"),
     (Tab::Stack, "Star trails, stacked here"),
     (Tab::Pano, "360 frame"),
     (Tab::Cel, "Declination layout"),
+    (Tab::Sphere, "Sky sphere"),
     (Tab::Resid, "Residuals"),
     (Tab::Lens, "Lens models"),
     (Tab::Gaps, "Rotation test"),
@@ -104,6 +105,7 @@ struct App {
     /// Scroll offset to apply once to the results page.
     results_scroll: Option<f32>,
     play: Option<crate::play_ui::Play>,
+    sphere: crate::sphere_ui::SphereTab,
     flip_request: std::cell::Cell<bool>,
     /// Tracked (equatorial mount) footage: converted to the fixed view before the analysis.
     from_mount: bool,
@@ -152,6 +154,7 @@ impl Default for App {
             picker: None,
             results_scroll: None,
             play: None,
+            sphere: Default::default(),
             flip_request: Default::default(),
             from_mount: false,
             mount: None,
@@ -792,6 +795,11 @@ impl eframe::App for App {
                 Tab::Slopes => self.slopes(ui),
                 Tab::Results => self.results_tab(ui),
                 Tab::Mount => self.mount_tab(ui),
+                Tab::Sphere => {
+                    if let Some(a) = &self.result {
+                        self.sphere.ui(ui, a, self.play.as_mut());
+                    }
+                }
             }
         });
     }
@@ -842,6 +850,20 @@ mod tests {
             h.step();
             h.step();
             h.render().unwrap().save(dir.join("gui_stack.png")).unwrap();
+        }
+        for (outside, name) in [(false, "gui_sky_sphere.png"), (true, "gui_sky_sphere_outside.png")] {
+            {
+                let s = h.state_mut();
+                s.tab = Tab::Sphere;
+                s.sphere.look.outside = outside;
+                s.sphere.look.az = std::env::var("STAR_TRAILS_SPHERE_AZ").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(150.0).to_radians();
+                s.sphere.look.alt = 35f64.to_radians();
+                s.sphere.look.fov = if outside { 55f64.to_radians() } else { 100f64.to_radians() };
+            }
+            h.step();
+            h.step();
+            h.step();
+            h.render().unwrap().save(dir.join(name)).unwrap();
         }
         // playback stills: a raw frame with the heads, then the trails building up in the declination layout
         for (tab, trails, name) in [(Tab::Input, false, "gui_playback.png"), (Tab::Cel, true, "gui_playback_trails.png")] {

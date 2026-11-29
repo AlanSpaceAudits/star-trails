@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// Longest side of a displayed frame.
-const DISPLAY_PX: usize = 2048;
+pub const DISPLAY_PX: usize = 2048;
 const AMBER: Color32 = Color32::from_rgb(255, 184, 28);
 const HEAD: Color32 = Color32::from_rgb(0x6e, 0xd2, 0xe6);
 
@@ -131,6 +131,10 @@ pub struct Play {
     list: Arc<Vec<usize>>,
     last_step: Instant,
     tex: Option<(View, usize, bool, TextureHandle)>,
+    /// The pixels of the last frame received (view, playhead, trails), for the sky sphere.
+    pub last: Option<(View, usize, bool, Arc<ColorImage>)>,
+    /// Frame the playback started on: the reference of the software mount on the sky sphere.
+    pub ref_frame: usize,
     asked: Option<(View, usize, bool)>,
     circles: HashMap<View, Vec<Vec<Option<(f32, f32)>>>>,
 }
@@ -159,6 +163,8 @@ impl Play {
             list,
             last_step: Instant::now(),
             tex: None,
+            last: None,
+            ref_frame: view_frame,
             asked: None,
             circles,
         }
@@ -176,7 +182,9 @@ impl Play {
     /// Receives frames and moves the playhead.
     pub fn tick(&mut self, ctx: &egui::Context, view: View) {
         while let Ok(o) = self.rx.try_recv() {
-            let tex = ctx.load_texture("play", o.img, TextureOptions::LINEAR);
+            let img = Arc::new(o.img);
+            let tex = ctx.load_texture("play", (*img).clone(), TextureOptions::LINEAR);
+            self.last = Some((o.view, o.pos, o.trails, img));
             self.tex = Some((o.view, o.pos, o.trails, tex));
         }
         if !self.active {
@@ -208,6 +216,11 @@ impl Play {
     #[cfg(test)]
     pub fn to_middle(&mut self) {
         self.pos = self.list.len() / 2;
+    }
+
+    /// Frame index at the playhead.
+    pub fn frame(&self) -> usize {
+        self.list.get(self.pos).copied().unwrap_or(0)
     }
 
     /// True when the frame at the playhead is on screen for this view.
