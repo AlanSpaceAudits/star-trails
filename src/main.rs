@@ -15,7 +15,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--pole north|south] [--batch] [--sphere-video]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--pole north|south] [--batch] [--sphere-video] [--lens-from RESULTS.json]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                              [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
@@ -40,6 +40,8 @@ Usage:
   --mirrored: the footage is mirrored left to right; flip every frame first.
   --sphere-video: also write NAME_sky_sphere.mp4: the trail stack painted on a sphere about the observer, a slow
      look-around from the inside (20 s), then the sphere from the outside (4 s), with the axis and the circles.
+  --lens-from RESULTS.json: hold the lens (centre, scale, rule and its parameters) of an earlier run of the same camera;
+     only the pole and the turn are fitted, and the latitude of the free lens fit is shown next to it.
   --batch: INPUT is a folder of videos, one per night, of one camera: each night is analysed (outputs in OUT/NAME),
      then the per-night latitudes and their spread are listed (OUT/batch_summary.csv); over 2° apart is flagged.
   --video-size WxH: largest size of the videos written (playback, mount views, side by sides); default 1920x1080,
@@ -122,6 +124,7 @@ fn cli(a: &[String]) -> Result<(), String> {
                     match k.as_str() {
                         "kind" => o.kind = Some(v.parse::<Kind>()?),
                         "lat" => o.lat = Some(num(&v)?),
+                        "lens-from" => o.lens_from = Some(PathBuf::from(v)),
                         "pole" => {
                             o.pole = match v.to_ascii_lowercase().as_str() {
                                 "south" => Some(true),

@@ -649,6 +649,8 @@ pub struct Hold {
     pub turn: Option<f64>,
     /// Lens scale k (fisheye), detection-grid px.
     pub scale: Option<f64>,
+    /// The rule's extra lens parameters held at their start values.
+    pub extras: bool,
 }
 
 impl Hold {
@@ -657,7 +659,11 @@ impl Hold {
         (0..n)
             .filter(|&i| {
                 let fish = matches!(m, Model::Fisheye(_));
-                !(fish && self.center.is_some() && i < 2) && !(fish && self.scale.is_some() && i == 2) && !(self.turn.is_some() && i == n - 1)
+                let extra = match m {
+                    Model::Fisheye(l) => l.extra(),
+                    _ => 0,
+                };
+                !(fish && self.center.is_some() && i < 2) && !(fish && self.scale.is_some() && i == 2) && !(fish && self.extras && i >= 3 && i < 3 + extra) && !(self.turn.is_some() && i == n - 1)
             })
             .collect()
     }

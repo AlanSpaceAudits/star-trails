@@ -204,3 +204,17 @@ fn batch_flags_nights_that_disagree() {
     let (lines, flag) = batch_summary(&[row("a", Some(43.7)), row("b", Some(53.5))]);
     assert!(flag && lines.iter().any(|l| l.contains("9.80° apart")), "{lines:?}");
 }
+
+#[test]
+fn lens_from_results_json() {
+    let dir = std::env::temp_dir().join(format!("st_lens_from_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("r.json");
+    std::fs::write(&p, r#"{"camera":{"cx":952.3,"cy":950.7,"k":639.8,"model":{"polynomial":{"k1":-0.05,"k2":-0.002}}}}"#).unwrap();
+    let f = star_trails::pipeline::lens_from_json(&p).unwrap();
+    assert_eq!(f.model.params(), vec![-0.05, -0.002]);
+    assert!((f.k - 639.8).abs() < 1e-9 && (f.cx - 952.3).abs() < 1e-9);
+    std::fs::write(&p, r#"{"camera":{"cx":1.0,"cy":2.0,"k":3.0,"model":"equisolid"}}"#).unwrap();
+    assert_eq!(star_trails::pipeline::lens_from_json(&p).unwrap().model.name(), "equisolid");
+    std::fs::remove_dir_all(&dir).ok();
+}

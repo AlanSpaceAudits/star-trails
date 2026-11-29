@@ -482,6 +482,9 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         if let (Some(h), Some(fr)) = (lc.center_held, lc.center_free) {
             lr.push(("Centre held on the circle / fitted".into(), vec![d(lat_text(h, e.sign_known, 3)), t(" / "), d(lat_text(fr, e.sign_known, 3))]));
         }
+        if let Some(fl) = lc.free_lens {
+            lr.push(("Lens fitted freely instead".into(), vec![d(lat_text(fl, e.sign_known, 3)), t(" (the lens above is held from a file)")]));
+        }
         if let Some(tp) = &lc.track_poles {
             lr.push((
                 "Per-track pole".into(),

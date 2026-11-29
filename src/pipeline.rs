@@ -68,6 +68,8 @@ pub struct Opts {
     pub frames: Option<(usize, usize)>,
     /// Hold the lens centre on the image circle (true) or fit it, started at the circle (false).
     pub center_on_circle: bool,
+    /// A lens (centre, scale, rule and its parameters) to hold, from the results JSON of an earlier run.
+    pub lens_from: Option<PathBuf>,
     /// The pole the user names for a photo (true: south). A photo has no sense of rotation.
     pub pole: Option<bool>,
     /// Seconds between frames: holds the turn per frame at 360 deg x interval / 86,164.1 s.
@@ -93,7 +95,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, pole: None, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, lens_from: None, pole: None, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
     }
 }
 
@@ -253,6 +255,8 @@ pub struct LatChecks {
     pub trims: Vec<(String, f64)>,
     /// Lowest and highest latitude over the lens rules within 10 %, the centre held and fitted, and the trim choices.
     pub method_range: Option<(f64, f64)>,
+    /// Latitude of the free lens fit when a lens is held from a file (--lens-from).
+    pub free_lens: Option<f64>,
     /// Pole from one small circle per track (tracks of at least 7.5 deg of turn), median of the centres.
     pub track_poles: Option<crate::tracks::TrackPoles>,
     /// Stated uncertainty: the bootstrap sd and half the method range, added in quadrature.
@@ -358,6 +362,24 @@ impl Drop for TempDir {
 }
 
 pub type Progress<'a> = &'a (dyn Fn(&str, f32) + Sync);
+
+/// The lens of an earlier run: `camera` of its results JSON (full-frame pixels).
+pub fn lens_from_json(p: &Path) -> Result<Fisheye, String> {
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| format!("--lens-from {}: {e}", p.display()))?).map_err(|e| format!("--lens-from {}: {e}", p.display()))?;
+    let c = &j["camera"];
+    let num = |k: &str| c[k].as_f64().ok_or(format!("--lens-from {}: no camera.{k}", p.display()));
+    let model = match &c["model"] {
+        serde_json::Value::String(s) => s.parse::<Lens>()?,
+        serde_json::Value::Object(m) => {
+            let (name, v) = m.iter().next().ok_or("--lens-from: empty lens model")?;
+            let base: Lens = name.parse()?;
+            let ps: Vec<f64> = v.as_object().map(|o| o.values().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+            base.with(&ps)
+        }
+        _ => return Err(format!("--lens-from {}: camera.model not understood", p.display())),
+    };
+    Ok(Fisheye { cx: num("cx")?, cy: num("cy")?, k: num("k")?, model })
+}
 
 /// One night of a `--batch` run: clip name, latitude (None when not measurable), stated ± and why not measurable.
 pub struct BatchRow {
@@ -640,7 +662,9 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let circ = sc.circle.map(|c| (c.cx, c.cy, c.r));
         circle_full = sc.circle.map(|c| track::Circle { cx: c.cx * d.factor as f64, cy: c.cy * d.factor as f64, r: c.r * d.factor as f64, ..c });
         let turn_held = o.interval.map(|t| (t * d.step as f64 / 86164.1 * std::f64::consts::TAU).abs());
-        let hold = track::Hold { center: if o.center_on_circle { circ.map(|c| (c.0, c.1)) } else { None }, turn: turn_held, scale: None };
+        let hold = track::Hold { center: if o.center_on_circle { circ.map(|c| (c.0, c.1)) } else { None }, turn: turn_held, scale: None, extras: false };
+        let mut boot_hold = track::Hold { scale: None, ..hold };
+        let held_lens = match &o.lens_from { Some(p) => Some(lens_from_json(p)?), None => None };
         stack_gray = Some((sc.stack.clone(), sc.w, sc.h));
         view_frame = sc.last_used;
         heads_total = sc.heads.iter().map(|v| v.len()).sum();
@@ -723,11 +747,34 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                 })
                 .collect();
             lens_chosen = Some(best);
-            (fits[best].fit.clone(), Model::Fisheye(fits[best].model))
+            // a lens from a file (Kapali et al., 2025, Sec. 2 and 4.1.1: intrinsics fitted once and held): only the axis
+            // and the turn are fitted; the free fit stays for comparison
+            if let Some(hl) = &held_lens {
+                let l = Fisheye { cx: hl.cx / fd, cy: hl.cy / fd, k: hl.k / fd, model: hl.model };
+                let fb = &fits[best].fit;
+                let mut q0 = vec![l.cx, l.cy, l.k];
+                q0.extend(l.model.params());
+                q0.extend([fb.u, fb.w, fb.a]);
+                let hh = track::Hold { center: Some((l.cx, l.cy)), scale: Some(l.k), extras: true, ..hold };
+                let f = track::fit_held(&pr, Model::Fisheye(l.model), hh, &[q0])?;
+                lat_checks.free_lens = Some(lat_of(fb));
+                boot_hold = hh;
+                notes.push(format!(
+                    "Lens held from {}: {} rule, centre ({:.1}, {:.1}) px, k {:.1} px; only the pole and the turn are fitted.",
+                    o.lens_from.as_ref().map_or(String::new(), |p| p.display().to_string()),
+                    hl.model.name(),
+                    hl.cx,
+                    hl.cy,
+                    hl.k
+                ));
+                (f, Model::Fisheye(l.model))
+            } else {
+                (fits[best].fit.clone(), Model::Fisheye(fits[best].model))
+            }
         };
         let full = scale_cam(&t.cam, fd, w, h);
         progress("latitude: bootstrap of the pole (50 resamples)", 0.55);
-        boot = track::bootstrap_axes(&pr, model, track::Hold { center: hold.center, turn: hold.turn.map(|_| t.a), scale: None }, &t.q, 50, 7);
+        boot = track::bootstrap_axes(&pr, model, track::Hold { turn: boot_hold.turn.map(|_| t.a), ..boot_hold }, &t.q, 50, 7);
         boot_method = format!(
             "50 resamples of the {} pairs, drawn with replacement; {} pole fitted again for each",
             sep(pr.len()),
@@ -856,6 +903,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         for t in lat_checks.trims.iter_mut() {
             t.1 *= sign;
         }
+        lat_checks.free_lens = lat_checks.free_lens.map(|v| v * sign);
         lat_checks.method_range = lat_checks.method_range.map(|(a, b)| if sign < 0.0 { (-b, -a) } else { (a, b) });
         let mut all: Vec<f64> = vec![e.deg];
         all.extend(lat_checks.rules.iter().map(|r| r.1));
