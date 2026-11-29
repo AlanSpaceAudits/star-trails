@@ -183,6 +183,16 @@ matches the stars of the footage to a star catalogue. It is off by default; with
 - the footage-only values next to the values from the stars, with the difference: pole in view, lens rule, centre, scale, pole angle from the lens axis,
   and the latitude for a camera pointed straight up (the Dec of the lens axis).
 
+With a time and a site the check also gives the camera in the horizon frame (Kapali et al., 2025, Sec. 3.1, Fig. 6, Sec. 4.2.2): the local sidereal time
+(Greenwich mean sidereal time of Aoki et al., 1982, plus the east longitude) puts the zenith on the sky, z = (cos φ cos LST, cos φ sin LST, sin φ);
+the catalog attitude takes it into the lens frame. The results give the tilt of the lens axis from the zenith and the azimuth it leans toward, the yaw
+(azimuth of image-up), the tilt toward the pole (the error it puts into the camera-up latitude), and the horizon tilt from the footage next to it.
+The site comes from `--lat` and `--lon` or the files (GPS, FITS SITELAT/SITELONG); the time from the frame times of the files (FITS DATE-OBS, file names)
+or `--time` (UTC of the first frame, with the interval from `--interval` or the files). With a time the planets Mercury to Saturn are placed from
+approximate Keplerian elements (Standish, JPL), and footage stars at a planet are left out of the match before the attitude is fitted again (Kapali et al., 2025, Sec. 4.2.1).
+The catalog lens fit also tries the four-term Kannala-Brandt rule (r = k θ(1 + k1 θ² + k2 θ⁴ + k3 θ⁶ + k4 θ⁸), Kapali et al., 2025, Eq. 1), once more with
+the vertical image scale free (separate Fx and Fy, Sec. 4.1.1), and reports the mean miss of the matched stars (the mean Euclidean error of Sec. 6).
+
 When the stars show a mirrored image and `--mirrored` was not given, the results show a warning that suggests `--mirrored`. The frames are not flipped automatically.
 
 How it works:
@@ -208,7 +218,8 @@ from the method choices. The method choices are shown one by one:
 
 - the latitudes of all lens rules whose median miss is within 10 % of the best,
 - the latitude with the lens centre held on the image circle and with it fitted from the stars,
-- the latitude with the refit trim off and with one limit for all pairs (the default is a limit per ring).
+- the latitude with the refit trim off and with one limit for all pairs (the default is a limit per ring),
+- the latitude of the per-track pole (below).
 
 Over 2° between the method choices, or over 1° (1 sd) from the resampling, and no latitude is given.
 
@@ -216,6 +227,19 @@ A camera that does not point straight up sees the edge of the sky further from t
 In 12 sectors around the lens axis the 95th percentile of the angle of the star heads from the axis is taken, and a cosine is fitted.
 When its amplitude is over 5° (the two sides more than 10° apart) the results say "The camera may not point straight up".
 Terrain on one side does the same, so this is a warning, not a gate. On synthetic footage the amplitude is 2.2° level, 3.3° at a 6° tilt and 7.2° at a 12° tilt.
+
+**Per-track pole** (Kapali et al., 2025, Sec. 4.2.1, Fig. 13). A second pole that shares neither the pair model nor the refit trim with the
+rotation fit. The heads are linked into tracks (mutual nearest heads one step apart whose motion continues one step later); tracks that cover at least
+7.5° of turn (half an hour) are kept. Each track's heads go to unit vectors through the chosen lens, and a small circle is fitted to them on the sphere:
+the start is the normal of the plane through the points (smallest eigenvector of their covariance), then the centre that makes the angle to every point
+the same, by least squares. The pole is the component-wise median of the centres. The results give the number of tracks, the median pole's offset from
+the pole of the rotation fit, the scatter (median deviation), the share of tracks more than 3 times that off (reflections, satellites, aircraft), and the slope
+of the per-track pole angle against the track's distance from the lens axis: near 0 when the lens rule fits, a slope when it stretches or squeezes the edge.
+On VERITAS: 340 tracks, 0.11° from the rotation-fit pole, slope 0.008°/°; on ASK056 (28 Nov): 131 tracks, 0.03°, slope -0.001°/°.
+
+**A camera that moved during the clip** (Kapali et al., 2025, Sec. 3.2, 5). The pole and the turn are fitted again on each third of the frames with the lens held.
+When the pole pixels of the thirds lie further apart than 3 times the spread of the resampled pole for a third of the pairs, the results say
+"The camera may have moved during the clip", give the frames, and give no latitude.
 
 When either range is wider than 1° (and not over 3°), the results say in amber: "The footage does not pin the lens down; the latitude range is A to B."
 All latitudes assume the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees.
@@ -225,6 +249,29 @@ All latitudes assume the camera points straight up. A tilt of t degrees moves th
 `star-trails analyze FOLDER --batch` runs every video in the folder (one per night of one fixed camera) and lists the latitude of each
 night with its ±, then the median and the spread (`OUT/batch_summary.csv`, each night's outputs in `OUT/NAME`).
 One fixed camera should give the same latitude every night: nights more than 2° apart are flagged.
+
+After the first pass the nights are ranked by pairs over median miss, and every other night is run again with the lens of the best night held
+(`--lens-from`, below; Kapali et al., 2025, Sec. 2, 4.2.1, 5: intrinsics fitted once and held, a poor night still gives an estimate).
+The spread then uses the held-lens latitudes, so it shows the camera, not lens noise. With the same lens, a pole that moves between two nights by more
+than 3 times the spread of the two resampled poles is flagged: the camera moved. `batch_summary.csv` gives, per night and lens (own or held):
+latitude, ±, pairs, median miss, pole pixel, its spread, the mean miss of the catalog stars when that check ran, and why a night has no latitude.
+
+### A lens from an earlier run
+
+`--lens-from RESULTS.json` holds the lens of an earlier run of the same camera (its centre, scale, rule and the rule's parameters, from `camera`
+in the results JSON). Only the pole and the turn are fitted; the latitude of the free lens fit is shown next to it.
+
+### Minutes between frames
+
+When the stars move more than half the pair distance between frames (still sequences a few minutes apart), the pair distance is raised three times
+(at most a quarter of the frame). After the first fit each head is matched to the head where the fit predicts it one step later (within 3 times the
+median miss, mutual), and the fit is made again (Kapali et al., 2025, Sec. 4.2.1: cadences up to 15 minutes).
+
+### Altitude and azimuth of every pixel
+
+`--altaz-map` writes `NAME_altitude.npy` and `NAME_azimuth.npy` (float32, one value per input pixel, degrees, azimuth from north toward east,
+NaN outside the covered sky) and `NAME_altaz.json` with the lens and the zenith used (the horizon zenith when it is good, else the lens axis):
+a sky map from the footage alone, as the lookup tables of Kapali et al. (2025, Sec. 4).
 
 ## Footage only, and optional checks
 
@@ -839,6 +886,7 @@ STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<folder> cargo test --release scree
 
 The methods below are used in the code. Each entry names where it is used.
 
+- Aoki, S., Guinot, B., Kaplan, G. H., Kinoshita, H., McCarthy, D. D., & Seidelmann, P. K. (1982). The new definition of universal time. *Astronomy and Astrophysics*, 105, 359-361. (Greenwich mean sidereal time, catalog check with time and site.)
 - Bennett, G. G. (1982). The calculation of astronomical refraction in marine navigation. *Journal of Navigation*, 35(2), 255-259. (Refraction at the pole's altitude, horizon section.)
 - Bigün, J., & Granlund, G. H. (1987). Optimal orientation detection of linear symmetry. *Proceedings of the First International Conference on Computer Vision*, 433-438. (Structure tensor: streak direction in photos and the slope test.)
 - Branch, M. A., Coleman, T. F., & Li, Y. (1999). A subspace, interior, and conjugate gradient method for large-scale bound-constrained minimization problems. *SIAM Journal on Scientific Computing*, 21(1), 1-23. (Trust-region least squares, ported from SciPy's `least_squares`.)
@@ -846,8 +894,10 @@ The methods below are used in the code. Each entry names where it is used.
 - Efron, B. (1979). Bootstrap methods: Another look at the jackknife. *The Annals of Statistics*, 7(1), 1-26. (Resampled spread of the pole and the latitude.)
 - Fischler, M. A., & Bolles, R. C. (1981). Random sample consensus: A paradigm for model fitting with applications to image analysis and automated cartography. *Communications of the ACM*, 24(6), 381-395. (RANSAC: horizon plane, mount-to-fixed rotations.)
 - Hoffleit, D., & Warren, W. H., Jr. (1991). *The Bright Star Catalogue* (5th rev. ed.). NASA Astronomical Data Center. (Catalog star check.)
+- Kapali, S., Henderson, M. P., Riccobono, J., Migliozzi, M. A., & Kerr, R. B. (2025). Auto-Cal: Automated and continuous geo-referencing of all-sky imagers using fisheye lens modeling and star tracks. arXiv:2508.17146. (Per-track small-circle pole, Sec. 4.2.1 and Fig. 13; a lens held from an earlier fit, Sec. 2 and 4.1.1; nights of one camera with the best lens held and a moved camera flagged, Sec. 3.2, 4.2.1 and 5; mean Euclidean error, Sec. 6; sparse cadence, Sec. 4.2.1; median filter before dots, Sec. 4.2.1; altitude and azimuth maps, Sec. 4; camera tilt and yaw in the horizon frame from catalog stars, time and site, Sec. 3.1, 4.2.2 and Fig. 6; four-term Kannala-Brandt rule, Eq. 1, and separate Fx and Fy, Sec. 4.1.1; planets left out, Sec. 4.2.1.)
 - Kannala, J., & Brandt, S. S. (2006). A generic camera model and calibration method for conventional, wide-angle, and fish-eye lenses. *IEEE Transactions on Pattern Analysis and Machine Intelligence*, 28(8), 1335-1340. (Polynomial lens rule.)
 - Lieske, J. H., Lederle, T., Fricke, W., & Morando, B. (1977). Expressions for the precession quantities based upon the IAU (1976) system of astronomical constants. *Astronomy and Astrophysics*, 58, 1-16. (Precession of catalog positions.)
+- Standish, E. M. *Keplerian elements for approximate positions of the major planets*. JPL Solar System Dynamics. https://ssd.jpl.nasa.gov/planets/approx_pos.html (Planet positions, catalog check with time.)
 - Lucas, B. D., & Kanade, T. (1981). An iterative image registration technique with an application to stereo vision. *Proceedings of the 7th International Joint Conference on Artificial Intelligence*, 674-679. (Feature tracking on the ground, mount to fixed.)
 - Rodrigues, O. (1840). Des lois géométriques qui régissent les déplacements d'un système solide dans l'espace. *Journal de Mathématiques Pures et Appliquées*, 5, 380-440. (Rotation of a direction about an axis.)
 - Schwarz, G. (1978). Estimating the dimension of a model. *The Annals of Statistics*, 6(2), 461-464. (Information criterion for the choice of lens rule.)
