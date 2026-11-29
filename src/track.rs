@@ -1159,7 +1159,7 @@ mod tests {
         let a5 = -0.0125;
         let q = vec![cam.cx, cam.cy, cam.k, ncp[2].acos(), ncp[1].atan2(ncp[0]), a5];
         let lim = cam.theta_at(h as f64 / 2.0);
-        let sky = crate::sky::Sky::new(&Cam::Fisheye(cam), ncp, Some(a5), None, lim);
+        let sky = crate::sky::Sky::new(&Cam::Fisheye(cam), ncp, Some(a5), None, None, lim);
         assert_eq!(sky.south, Some(false));
         let om = a5 / 5.0 * crate::camera::dot(ncp, sky.pole).signum();
         let heads = crate::slope::track_heads(&Cam::Fisheye(cam), &sky, om, 231, 0.0);

@@ -478,7 +478,7 @@ mod tests {
         };
         let m = Model::Fisheye(Lens::Equidistant);
         let f = track::fit(&p, w, h, m).unwrap();
-        let sky = Sky::new(&f.cam, f.s, Some(f.a), None, None, None, 90f64.to_radians());
+        let sky = Sky::new(&f.cam, f.s, Some(f.a), None, None, 90f64.to_radians());
         let est = LatEstimate::new(f.s, sky.south, &[], String::new());
         let mut tp = ends(&f.cam, &sky, w, h, true, est.deg);
         tp.split = split_track(&p, m, &f.q, sky.pole, sky.south);
@@ -563,7 +563,7 @@ mod tests {
         let f = fits.into_iter().nth(best).unwrap();
         let c = f.circle.expect("image circle");
         assert!((c.0 - truth.cx).abs() < 3.0 && (c.1 - truth.cy).abs() < 3.0 && (c.2 - 380.0).abs() < 4.0, "circle {c:?}");
-        let sky = Sky::new(&f.cam, f.s, None, None, 90f64.to_radians());
+        let sky = Sky::new(&f.cam, f.s, None, None, None, 90f64.to_radians());
         let est = LatEstimate::new(f.s, None, &[], String::new());
         let mut tp = ends(&f.cam, &sky, w, h, true, est.deg);
         tp.split = split_photo(&f, sky.pole, None);
