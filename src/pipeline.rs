@@ -259,6 +259,8 @@ pub struct LatChecks {
     /// distance between them (px).
     pub windows: Vec<(usize, usize, f64, f64)>,
     pub window_jump_px: Option<f64>,
+    /// Spread (rms, full-frame px) of the pole pixel over the resampled pairs.
+    pub pole_px_sd: Option<f64>,
     /// Shown when the pole moves between the thirds of the clip by more than the resampling allows.
     pub move_warning: Option<String>,
     /// Latitude of the free lens fit when a lens is held from a file (--lens-from).
@@ -387,36 +389,102 @@ pub fn lens_from_json(p: &Path) -> Result<Fisheye, String> {
     Ok(Fisheye { cx: num("cx")?, cy: num("cy")?, k: num("k")?, model })
 }
 
-/// One night of a `--batch` run: clip name, latitude (None when not measurable), stated ± and why not measurable.
+/// One night of a `--batch` run: latitude (None when not measurable), stated ±, why not measurable, and the fit:
+/// pairs, median miss (px), pole pixel and the spread of the resampled pole pixel (px).
+#[derive(Clone, Debug, Default)]
 pub struct BatchRow {
     pub clip: String,
     pub lat: Option<f64>,
     pub pm: Option<f64>,
     pub why: String,
+    pub pairs: usize,
+    pub miss: f64,
+    pub pole_px: Option<(f64, f64)>,
+    pub pole_sd: Option<f64>,
 }
 
-/// Summary of the nights of one camera: per-night lines, then the spread; flags nights that disagree by over 2 deg.
-pub fn batch_summary(rows: &[BatchRow]) -> (Vec<String>, bool) {
-    let mut out: Vec<String> = rows
-        .iter()
-        .map(|r| match r.lat {
-            Some(l) => format!("{:40} {:>9.3}°{}", r.clip, l, r.pm.map_or(String::new(), |p| format!(" ± {p:.2}°"))),
-            None => format!("{:40}   no latitude: {}", r.clip, r.why),
-        })
-        .collect();
-    let l: Vec<f64> = rows.iter().filter_map(|r| r.lat).collect();
+impl BatchRow {
+    pub fn of(clip: &str, a: &Analysis) -> BatchRow {
+        let nm = a.lat.not_measurable.clone().or(a.no_verdict.first().cloned());
+        BatchRow {
+            clip: clip.into(),
+            lat: a.lat_est.as_ref().filter(|_| nm.is_none()).map(|e| e.deg),
+            pm: a.lat.total_sd.or(a.lat_est.as_ref().map(|e| e.sd_deg)),
+            why: nm.unwrap_or_default(),
+            pairs: a.track.as_ref().map_or(0, |t| t.pairs),
+            miss: a.track.as_ref().map_or(f64::NAN, |t| t.median_px),
+            pole_px: Some(a.pole_px),
+            pole_sd: a.lat.pole_px_sd,
+        }
+    }
+    /// Rank of a night: more pairs and a smaller miss are better; nights without a latitude come last.
+    pub fn rank(&self) -> f64 {
+        if self.lat.is_none() { f64::NEG_INFINITY } else { self.pairs as f64 / self.miss.max(1e-3) }
+    }
+}
+
+/// The night whose lens the others hold: the best ranked night with a latitude.
+pub fn batch_best(rows: &[BatchRow]) -> Option<usize> {
+    (0..rows.len()).filter(|&i| rows[i].lat.is_some()).max_by(|&a, &b| rows[a].rank().total_cmp(&rows[b].rank()))
+}
+
+/// Summary of the nights of one camera. `free`: each night with its own lens; `held`: each night with the lens of the
+/// best night (`best`), when that pass ran. The spread uses the held latitudes when there are any, so it shows the
+/// camera, not lens noise. Flags nights over 2 deg apart, and a pole that moves between nights (held lens) by more than
+/// 3 x the spread of the two resampled poles: the camera moved (Kapali et al., 2025, Sec. 3.2, 5).
+pub fn batch_summary(free: &[BatchRow], held: &[BatchRow], best: Option<usize>) -> (Vec<String>, bool) {
+    let mut out = vec![];
+    let use_held = !held.is_empty();
+    for (i, r) in free.iter().enumerate() {
+        let f = match r.lat {
+            Some(l) => format!("{l:.3}°{}", r.pm.map_or(String::new(), |p| format!(" ± {p:.2}°"))),
+            None => format!("no latitude: {}", r.why),
+        };
+        let h = held.iter().find(|h| h.clip == r.clip).map(|h| match h.lat {
+            Some(l) => format!("; with the lens of the best night {l:.3}°{}", h.pm.map_or(String::new(), |p| format!(" ± {p:.2}°"))),
+            None => format!("; with the lens of the best night: no latitude ({})", h.why),
+        });
+        let mark = if Some(i) == best { " (best night: its lens is held for the others)" } else { "" };
+        out.push(format!("{:32} {f}{}{mark}", r.clip, h.unwrap_or_default()));
+    }
+    let set: Vec<&BatchRow> = if use_held {
+        free.iter().enumerate().map(|(i, r)| if Some(i) == best { r } else { held.iter().find(|h| h.clip == r.clip).unwrap_or(r) }).collect()
+    } else {
+        free.iter().collect()
+    };
+    let l: Vec<f64> = set.iter().filter_map(|r| r.lat).collect();
     let mut flag = false;
     if l.len() >= 2 {
         let (lo, hi) = (l.iter().cloned().fold(f64::INFINITY, f64::min), l.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
         let mut v = l.clone();
         v.sort_by(f64::total_cmp);
-        out.push(format!("{} nights with a latitude: median {:.3}°, from {:.3}° to {:.3}° ({:.2}° apart)", l.len(), v[v.len() / 2], lo, hi, hi - lo));
+        out.push(format!(
+            "{} nights with a latitude{}: median {:.3}°, from {:.3}° to {:.3}° ({:.2}° apart)",
+            l.len(),
+            if use_held { " (one lens for all)" } else { "" },
+            v[v.len() / 2],
+            lo,
+            hi,
+            hi - lo
+        ));
         if hi - lo > 2.0 {
             flag = true;
             out.push("The nights disagree by more than 2°: one fixed camera should give the same latitude every night. Check the camera (moved, tilted, refocused) and the nights' quality before using any of them.".into());
         }
     } else {
         out.push(format!("{} night(s) with a latitude: no spread to compare", l.len()));
+    }
+    if use_held {
+        for w in set.windows(2) {
+            if let (Some(a), Some(b), Some(sa), Some(sb)) = (w[0].pole_px, w[1].pole_px, w[0].pole_sd, w[1].pole_sd) {
+                let d = (a.0 - b.0).hypot(a.1 - b.1);
+                let lim = 3.0 * sa.hypot(sb);
+                if d > lim.max(1.0) {
+                    flag = true;
+                    out.push(format!("The pole moves by {d:.1} px between {} and {} with the same lens (above {:.1} px): the camera moved.", w[0].clip, w[1].clip, lim.max(1.0)));
+                }
+            }
+        }
     }
     (out, flag)
 }
@@ -821,6 +889,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                     }
                 }
                 let limit = (3.0 * std::f64::consts::SQRT_2 * spread * 3f64.sqrt() * fd).max(2.0 * fd);
+                lat_checks.pole_px_sd = Some(spread * fd);
                 lat_checks.windows = wins.iter().map(|w| (w.0, w.1, w.2 .0, w.2 .1)).collect();
                 lat_checks.window_jump_px = Some(jump);
                 if jump > limit {

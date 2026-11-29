@@ -191,27 +191,75 @@ fn cli(a: &[String]) -> Result<(), String> {
                 if clips.is_empty() {
                     return Err("--batch: the folder holds no video files".into());
                 }
-                let mut rows = vec![];
+                use star_trails::pipeline::{batch_best, batch_summary, BatchRow};
+                let mut rows: Vec<BatchRow> = vec![];
+                let mut jsons: Vec<Option<PathBuf>> = vec![];
                 for c in &clips {
                     let stem = c.file_stem().and_then(|s| s.to_str()).unwrap_or("clip").to_string();
                     eprintln!("== {stem}");
                     match analyze(c, &o, &prog) {
                         Ok(r) => {
+                            let mut js = None;
                             for p in r.write(&out.join(&stem))? {
                                 println!("wrote {}", p.display());
+                                if p.to_string_lossy().ends_with("_results.json") {
+                                    js = Some(p);
+                                }
                             }
-                            let nm = r.lat.not_measurable.clone().or(r.no_verdict.first().cloned());
-                            let lat = r.lat_est.as_ref().filter(|_| nm.is_none()).map(|e| e.deg);
-                            rows.push(star_trails::pipeline::BatchRow { clip: stem, lat, pm: r.lat.total_sd.or(r.lat_est.as_ref().map(|e| e.sd_deg)), why: nm.unwrap_or_default() });
+                            rows.push(BatchRow::of(&stem, &r));
+                            jsons.push(js);
                         }
-                        Err(e) => rows.push(star_trails::pipeline::BatchRow { clip: stem, lat: None, pm: None, why: e }),
+                        Err(e) => {
+                            rows.push(BatchRow { clip: stem, why: e, ..Default::default() });
+                            jsons.push(None);
+                        }
                     }
                 }
-                let (lines, flag) = star_trails::pipeline::batch_summary(&rows);
+                // every other night again with the lens of the best night held (Kapali et al., 2025, Sec. 4.2.1, 5)
+                let best = batch_best(&rows);
+                let mut held: Vec<BatchRow> = vec![];
+                if let (Some(b), true) = (best, o.lens_from.is_none() && clips.len() > 1) {
+                    if let Some(js) = jsons[b].clone() {
+                        let mut oh = o.clone();
+                        oh.lens_from = Some(js);
+                        for (i, c) in clips.iter().enumerate() {
+                            if i == b {
+                                continue;
+                            }
+                            let stem = rows[i].clip.clone();
+                            eprintln!("== {stem} (lens of {} held)", rows[b].clip);
+                            match analyze(c, &oh, &prog) {
+                                Ok(r) => {
+                                    r.write(&out.join(format!("{stem}_held_lens")))?;
+                                    held.push(BatchRow::of(&stem, &r));
+                                }
+                                Err(e) => held.push(BatchRow { clip: stem, why: e, ..Default::default() }),
+                            }
+                        }
+                    }
+                }
+                let (lines, flag) = batch_summary(&rows, &held, best);
                 std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
-                let mut csv = String::from("clip,latitude_deg,plus_minus_deg,not_measurable\n");
-                for r in &rows {
-                    csv += &format!("{},{},{},\"{}\"\n", r.clip, r.lat.map_or(String::new(), |l| format!("{l:.3}")), r.pm.map_or(String::new(), |p| format!("{p:.3}")), r.why.replace('"', "'"));
+                let mut csv = String::from("clip,lens,latitude_deg,plus_minus_deg,pairs,median_miss_px,pole_x,pole_y,pole_spread_px,not_measurable\n");
+                let line = |r: &BatchRow, lens: &str| {
+                    format!(
+                        "{},{lens},{},{},{},{},{},{},{},\"{}\"\n",
+                        r.clip,
+                        r.lat.map_or(String::new(), |l| format!("{l:.3}")),
+                        r.pm.map_or(String::new(), |p| format!("{p:.3}")),
+                        r.pairs,
+                        if r.miss.is_finite() { format!("{:.3}", r.miss) } else { String::new() },
+                        r.pole_px.map_or(String::new(), |p| format!("{:.1}", p.0)),
+                        r.pole_px.map_or(String::new(), |p| format!("{:.1}", p.1)),
+                        r.pole_sd.map_or(String::new(), |p| format!("{p:.2}")),
+                        r.why.replace('"', "'")
+                    )
+                };
+                for (i, r) in rows.iter().enumerate() {
+                    csv += &line(r, if Some(i) == best { "own (best night)" } else { "own" });
+                }
+                for r in &held {
+                    csv += &line(r, "held from the best night");
                 }
                 std::fs::write(out.join("batch_summary.csv"), csv).map_err(|e| e.to_string())?;
                 println!("\nNights of one camera\n{}", lines.join("\n"));

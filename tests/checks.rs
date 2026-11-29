@@ -197,11 +197,20 @@ fn explicit_kind_and_photo_pole() {
 
 #[test]
 fn batch_flags_nights_that_disagree() {
-    use star_trails::pipeline::{batch_summary, BatchRow};
-    let row = |c: &str, l: Option<f64>| BatchRow { clip: c.into(), lat: l, pm: Some(0.2), why: if l.is_none() { "the fit is not good enough".into() } else { String::new() } };
-    let (_, flag) = batch_summary(&[row("a", Some(49.1)), row("b", Some(49.6)), row("c", None)]);
-    assert!(!flag);
-    let (lines, flag) = batch_summary(&[row("a", Some(43.7)), row("b", Some(53.5))]);
+    use star_trails::pipeline::{batch_best, batch_summary, BatchRow};
+    let row = |c: &str, l: Option<f64>, pairs: usize, px: (f64, f64)| BatchRow { clip: c.into(), lat: l, pm: Some(0.2), why: if l.is_none() { "the fit is not good enough".into() } else { String::new() }, pairs, miss: 0.4, pole_px: Some(px), pole_sd: Some(0.5) };
+    let free = vec![row("a", Some(49.1), 9000, (100.0, 100.0)), row("b", Some(49.6), 4000, (100.5, 100.2)), row("c", None, 300, (90.0, 90.0))];
+    let best = batch_best(&free);
+    assert_eq!(best, Some(0));
+    let held = vec![row("b", Some(49.3), 4000, (100.4, 100.1)), row("c", Some(49.2), 300, (100.3, 99.8))];
+    let (lines, flag) = batch_summary(&free, &held, best);
+    assert!(!flag, "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("one lens for all")));
+    // a camera moved between nights b and c
+    let held2 = vec![row("b", Some(49.3), 4000, (100.4, 100.1)), row("c", Some(49.2), 300, (112.0, 100.0))];
+    let (lines, flag) = batch_summary(&free, &held2, best);
+    assert!(flag && lines.iter().any(|l| l.contains("the camera moved")), "{lines:?}");
+    let (lines, flag) = batch_summary(&[row("a", Some(43.7), 9000, (0.0, 0.0)), row("b", Some(53.5), 9000, (0.0, 0.0))], &[], None);
     assert!(flag && lines.iter().any(|l| l.contains("9.80° apart")), "{lines:?}");
 }
 
