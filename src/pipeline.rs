@@ -220,6 +220,9 @@ pub struct Analysis {
     pub starid: Option<crate::starid::StarId>,
     /// The mirror check (pattern of the bright stars), when it ran.
     pub mirror_check: Option<MirrorCheck>,
+    /// Ring spacing (presentation): rings every 10 deg from the pole and their pixel gaps, and the star-pair check.
+    pub rings: Option<crate::rings::RingSpacing>,
+    pub ring_img: Option<RgbImage>,
     /// Both ends of the axis.
     pub two_pole: Option<crate::twopole::TwoPole>,
     /// The horizon found in the footage.
@@ -844,6 +847,17 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         a.starid = identify(&a, obs_time(&a, o, a.view_frame).map(|t| t.0), false);
         a.horizon_attitude = horizon_attitude(&a, o);
     }
+    // ring spacing: rings every 10 deg from the pole on the stack (trails built here) or the input frame
+    let rs = crate::rings::compute(&a);
+    let base = match (&a.stack, a.trails.as_ref().is_some_and(|t| t.built)) {
+        (Some(st), true) => Some(st.clone()),
+        _ => a.frame_paths.get(a.view_frame).and_then(|p| load_rgb_m(p, a.mirrored).ok()),
+    };
+    if let Some(mut img) = base {
+        crate::rings::draw(&mut img, &a, &rs);
+        a.ring_img = Some(img);
+    }
+    a.rings = Some(rs);
     progress("done", 1.0);
     Ok(a)
 }
@@ -1890,6 +1904,8 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         starid: None,
         horizon_attitude: None,
         mirror_check: None,
+        rings: None,
+        ring_img: None,
         two_pole: Some(two_pole),
         horizon,
     })
@@ -1974,6 +1990,7 @@ impl Analysis {
             "latitude_given": self.lat_given,
             "mode": self.mode,
             "mirror_check": self.mirror_check,
+            "ring_spacing": self.rings,
             "horizon_attitude": self.horizon_attitude,
             "metadata": self.metadata,
             "lens_check": self.lens_check,
@@ -2034,6 +2051,9 @@ impl Analysis {
             (format!("{s}_declination.png"), &self.cel),
             (format!("{s}_declination_circles.png"), &self.cel_circles),
         ];
+        if let Some(r) = &self.ring_img {
+            v.push((format!("{s}_ring_spacing.png"), r));
+        }
         if let (Some(a), Some(b)) = (&self.stack, &self.stack_circles) {
             v.push((format!("{s}_stack.png"), a));
             v.push((format!("{s}_stack_circles.png"), b));

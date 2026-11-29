@@ -579,6 +579,25 @@ The file dialogs use `xdg-desktop-portal`.
 
 For a video file the program calls `ffmpeg` to write the frames to a temporary folder. Without ffmpeg, give a folder of frames.
 
+## Ring spacing
+
+The "Ring spacing" tab (after "Input + circles") draws rings every 10° from the fitted pole on the frame (or the trail stack), each labelled with
+its angle from the pole, and writes the pixel gap between neighbouring rings along 8 directions around the pole. Every ring step is the same 10°
+on the sky; the pixel gap changes with the distance from the pole and around the same ring. A chart gives the gap against the angle from the pole,
+one line per direction, with a dashed line for equal on the sky; for a 360 frame the results also give the scale along the rings (W / 360 / cos alt)
+and across them (H / 180).
+
+A measured check uses no model: pairs of tracked stars that keep their distance on the sky over the run (spread under 0.3°). Their pixel distance,
+divided by its median, is drawn against the frame. On the ESO 4K fisheye it changes by 10.3 % (median of the pairs) and up to 17.0 % (90 % of the pairs)
+as the stars cross the frame; on the Arches 360 video (Delicate Arch, frames 203..1110, every 2nd) by 23.9 % and up to 31.0 %.
+The declination layout shows the same rings as evenly spaced straight lines with the same labels: uneven in the frame, even when laid out by angle.
+The tab changes no measured number. The HTML report, `--details` and `NAME_ring_spacing.png` carry the same rings and numbers.
+
+<table><tr>
+<td width="50%"><img src="docs/images/gui_ring_spacing.png" alt="Ring spacing, fisheye"><br><sub><b>Fisheye (ESO La Silla).</b> The gaps between 10° rings and the star pairs.</sub></td>
+<td width="50%"><img src="docs/images/gui_ring_spacing_360.png" alt="Ring spacing, 360 frame"><br><sub><b>360 frame (Arches, Delicate Arch).</b> The gaps peak where the rings pass high in altitude.</sub></td>
+</tr></table>
+
 ## Sky sphere
 
 The "Sky sphere" tab paints every footage pixel at its direction on a unit sphere about the observer, and shows it

@@ -15,6 +15,7 @@ All releases of Star Trails. Dates are UTC.
 - Scenes: cuts and crossfades between views found from runs of frame differences where the ground changes; `shots` splits there.
   A camera that moved or a scene change in a 360 video (the pole of the thirds of the clip apart) stops the run and names the parts to run separately.
 - `--dim-ground` (window: "dim the ground"): the ground below the horizon dimmed in the 360 frame and the declination layout.
+- Ring spacing tab: rings every 10° from the pole with the pixel gap between them along 8 directions, a chart of the gaps, and the pixel distance of tracked star pairs over the run; in the report, `--details` and `NAME_ring_spacing.png`.
 - README complete for every feature, with screenshots of every tab at 2x; this changelog.
 
 ## v0.2.6 (2026-11-29)

@@ -31,8 +31,13 @@ pub struct TrackPoles {
 /// Tracks of heads: links from entry k to k + step (mutual nearest heads whose motion continues one step later, as for
 /// the pairs), chained. Returns each track as its head positions (detection grid).
 pub fn link(heads: &[Vec<(f64, f64)>], d: &Detect) -> Vec<Vec<(f64, f64)>> {
+    link_timed(heads, d).into_iter().map(|t| t.1).collect()
+}
+
+/// As `link`, with the entry of each track's first head (the heads follow every `step` entries).
+pub fn link_timed(heads: &[Vec<(f64, f64)>], d: &Detect) -> Vec<(usize, Vec<(f64, f64)>)> {
     let s = d.step.max(1);
-    let mut tracks: Vec<Vec<(f64, f64)>> = vec![];
+    let mut tracks: Vec<(usize, Vec<(f64, f64)>)> = vec![];
     // open[k]: for each head of entry k, the index of its track
     let mut open: Vec<Option<usize>> = vec![];
     let mut k = 0;
@@ -62,11 +67,11 @@ pub fn link(heads: &[Vec<(f64, f64)>], d: &Detect) -> Vec<Vec<(f64, f64)>> {
                 let t = match open[i] {
                     Some(t) => t,
                     None => {
-                        tracks.push(vec![p]);
+                        tracks.push((k, vec![p]));
                         tracks.len() - 1
                     }
                 };
-                tracks[t].push(q);
+                tracks[t].1.push(q);
                 next_open[j] = Some(t);
             }
         }

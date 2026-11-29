@@ -600,7 +600,7 @@ pub fn section(a: &Analysis) -> Option<Section> {
         rows.push(("Ring left out".into(), vec![d(format!("{}", hz.ring_points)), t(" edge points on a ring about the lens axis (camera housing or dome ring), not horizon".into())]));
     }
     if let Some(hm) = hz.height_m {
-        rows.push(("Dip".into(), vec![d(format!("{}′", num(hz.dip_deg * 60.0, 1))), t(format!(" for a camera {} m above the horizon (1.76′ × √h)", num(hm, 1)))]));
+        rows.push(("Dip".into(), vec![d(format!("{}'", num(hz.dip_deg * 60.0, 1))), t(format!(" for a camera {} m above the horizon (1.76' × √h)", num(hm, 1)))]));
     }
     let mut blocks = vec![Block::Rows(rows)];
     let mut details = vec![];
@@ -635,7 +635,7 @@ pub fn section(a: &Analysis) -> Option<Section> {
             let diff = if hz.sign_known { hz.lat_deg - l } else { hz.lat_deg.abs() - l.abs() };
             lr.push(("Latitude given".into(), vec![(lat_text(l, true, 3), Src::Given), t("; difference ".into()), d(deg(diff.abs(), 3))]));
         }
-        lr.push(("Refraction".into(), vec![d(format!("{}′", num(hz.refraction_arcmin, 1))), t(" at the pole's altitude (Bennett 1982): the pole is seen this much higher than it is; not taken off the latitudes above".into())]));
+        lr.push(("Refraction".into(), vec![d(format!("{}'", num(hz.refraction_arcmin, 1))), t(" at the pole's altitude (Bennett 1982): the pole is seen this much higher than it is; not taken off the latitudes above".into())]));
         blocks.push(Block::Formula(vec![
             vec![(String::from("latitude"), Src::Var), t(" = 90° − angle(zenith, north pole) = altitude of the north pole above the horizon plane".into())],
         ]));

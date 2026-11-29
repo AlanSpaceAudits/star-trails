@@ -33,11 +33,12 @@ pub fn run(input: Option<PathBuf>) -> Result<(), String> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Results, Input, Stack, Pano, Cel, Sphere, Resid, Lens, Gaps, Slopes, Mount }
+enum Tab { Results, Input, Rings, Stack, Pano, Cel, Sphere, Resid, Lens, Gaps, Slopes, Mount }
 
-const TABS: [(Tab, &str); 11] = [
+const TABS: [(Tab, &str); 12] = [
     (Tab::Results, "Results"),
     (Tab::Input, "Input + circles"),
+    (Tab::Rings, "Ring spacing"),
     (Tab::Stack, "Star trails, stacked here"),
     (Tab::Pano, "360 frame"),
     (Tab::Cel, "Declination layout"),
@@ -63,6 +64,7 @@ struct Tex {
     stack: Option<TextureHandle>,
     pano: Option<TextureHandle>,
     cel: Option<TextureHandle>,
+    rings: Option<TextureHandle>,
 }
 
 struct App {
@@ -353,6 +355,7 @@ impl App {
                         stack: a.stack.as_ref().map(|s| texture(ctx, "stack", s)),
                         pano: Some(texture(ctx, "pano", &a.pano)),
                         cel: Some(texture(ctx, "cel", &a.cel)),
+                        rings: a.ring_img.as_ref().map(|r| texture(ctx, "rings", r)),
                     };
                     self.result = Some(a);
                     done = true;
@@ -544,11 +547,23 @@ impl App {
         let multi = self.result.as_ref().is_some_and(|a| a.frame_paths.len() > 1);
         let ctrl = if multi { 64.0 } else { 0.0 };
         let max = egui::vec2(ui.available_width(), (ui.available_height() - ctrl).max(50.0));
+        if view == View::Cel {
+            ui.label(RichText::new("The same 10° rings as in the Ring spacing tab: uneven in the frame, even when laid out by angle from the pole.").color(GREY));
+        }
         let tex = self.play.as_ref().and_then(|p| p.texture(view).cloned()).or(still);
         if let Some(t) = tex {
             let r = show_image(ui, &t, max);
             if let Some(p) = &self.play {
                 p.overlay(ui, r, view, self.circles);
+            }
+            // the rings' angle from the pole, at the left of each straight line
+            if let (View::Cel, Some(a), true) = (view, &self.result, self.circles) {
+                let pa = ui.painter_at(r);
+                for dd in a.sky.circle_decs() {
+                    let fy = ((a.sky.dec_top - dd) / (a.sky.dec_top + 90.0)) as f32;
+                    let pos = egui::pos2(r.left() + 4.0, r.top() + fy * r.height() - 2.0);
+                    pa.text(pos, egui::Align2::LEFT_BOTTOM, format!("{:.0}°", dd + 90.0), egui::FontId::proportional(12.0), Color32::from_rgb(255, 184, 28));
+                }
             }
         }
         if let (Some(p), true) = (&mut self.play, multi) {
@@ -655,6 +670,48 @@ impl App {
             ui.label(RichText::new("Verdict").size(19.0).strong().color(Color32::WHITE));
             ui.add(egui::Label::new(job(&verdict(a), false, 16.0)).wrap());
             ui.add_space(20.0);
+        });
+    }
+
+    fn rings_tab(&self, ui: &mut egui::Ui) {
+        let Some(a) = &self.result else { return };
+        let Some(rs) = &a.rings else {
+            ui.label("No ring spacing for this run.");
+            return;
+        };
+        ui.label(RichText::new("Rings every 10° from the fitted pole: the same 10° on the sky everywhere. The numbers (cyan) are the pixel gaps between neighbouring rings along 8 directions. They change with the distance from the pole and around the same ring: that is the camera's projection, not the sky.").color(GREY));
+        let avail = ui.available_size();
+        let img_h = (avail.y * 0.62).max(120.0);
+        if let Some(t) = &self.tex.rings {
+            show_image(ui, t, egui::vec2(avail.x, img_h));
+        }
+        let pairs_line = match (rs.pairs_median_pct, rs.pairs_p90_pct) {
+            (Some(m), Some(p)) => format!("Measured: the same two stars, the same distance on the sky; the pixel distance changes by {m:.1} % (median of the pairs) and up to {p:.1} % (90 % of the pairs) as they cross the frame."),
+            _ => "Measured: too few long star tracks for the pair check.".to_string(),
+        };
+        ui.label(pairs_line);
+        let ph = (ui.available_height() - 10.0).max(80.0);
+        ui.columns(2, |cols| {
+            Plot::new("ring_gaps").height(ph).x_axis_label("angle from the pole (deg)").y_axis_label("pixel gap per 10° step (px)").legend(Legend::default()).show(&mut cols[0], |p| {
+                for (k, d) in rs.directions.iter().enumerate() {
+                    let pts: Vec<[f64; 2]> = d.gaps.iter().map(|g| [g.0 + 5.0, g.1]).collect();
+                    p.line(Line::new(format!("{:.0}°", d.hour_deg), pts).color(Color32::from_rgb((60 + 25 * k) as u8, (210 - 15 * k) as u8, 230)).width(1.8));
+                }
+                if let Some(mean) = {
+                    let v: Vec<f64> = rs.directions.iter().flat_map(|d| d.gaps.iter().map(|g| g.1)).collect();
+                    (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
+                } {
+                    let xs: Vec<f64> = rs.directions.iter().flat_map(|d| d.gaps.iter().map(|g| g.0)).collect();
+                    let (lo, hi) = (xs.iter().cloned().fold(f64::INFINITY, f64::min), xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max) + 10.0);
+                    p.line(Line::new("equal on the sky", vec![[lo, mean], [hi, mean]]).color(Color32::from_gray(160)).style(egui_plot::LineStyle::dashed_loose()));
+                }
+            });
+            Plot::new("ring_pairs").height(ph).x_axis_label("frame").y_axis_label("pixel distance / its median").legend(Legend::default()).show(&mut cols[1], |p| {
+                for (k, pr) in rs.pairs.iter().enumerate() {
+                    let pts: Vec<[f64; 2]> = pr.series.iter().map(|s| [s.0 as f64, s.1]).collect();
+                    p.line(Line::new(format!("pair {} ({:.0}° apart)", k + 1, pr.sep_deg), pts).width(1.5));
+                }
+            });
         });
     }
 
@@ -810,6 +867,7 @@ impl eframe::App for App {
                 Tab::Slopes => self.slopes(ui),
                 Tab::Results => self.results_tab(ui),
                 Tab::Mount => self.mount_tab(ui),
+                Tab::Rings => self.rings_tab(ui),
                 Tab::Sphere => {
                     if let Some(a) = &self.result {
                         self.sphere.ui(ui, a, self.play.as_mut());
@@ -841,6 +899,9 @@ mod tests {
                 dec_top: std::env::var("STAR_TRAILS_DEC_TOP").unwrap_or_default(),
                 size: "1600x800".into(),
                 credit: std::env::var("STAR_TRAILS_CREDIT").unwrap_or_default(),
+                frame_range: std::env::var("STAR_TRAILS_FRAMES").unwrap_or_default(),
+                frame_step: std::env::var("STAR_TRAILS_FRAME_STEP").unwrap_or_default(),
+                work_dir: std::env::var("STAR_TRAILS_WORK_DIR").unwrap_or_default(),
                 ..App::default()
             }
         });
@@ -855,6 +916,7 @@ mod tests {
         h.state_mut().results_scroll = std::env::var("STAR_TRAILS_RESULTS_SCROLL").ok().and_then(|v| v.parse().ok()).or(Some(560.0));
         for (tab, name) in [
             (Tab::Input, "gui_input_circles.png"),
+            (Tab::Rings, "gui_ring_spacing.png"),
             (Tab::Pano, "gui_360_frame.png"),
             (Tab::Cel, "gui_declination_layout.png"),
             (Tab::Resid, "gui_residuals.png"),

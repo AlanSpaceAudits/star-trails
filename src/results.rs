@@ -433,6 +433,44 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         }),
     }
 
+    // ring spacing (presentation only)
+    if let Some(rs) = &a.rings {
+        let mut head = vec!["angle from the pole".to_string()];
+        head.extend(rs.directions.iter().map(|dr| format!("{:.0}°", dr.hour_deg)));
+        let rows: Vec<Spans> = (0..17)
+            .filter(|j| rs.directions.iter().any(|dr| dr.gaps.iter().any(|g| (g.0 - 10.0 * *j as f64).abs() < 0.1)))
+            .map(|j| {
+                let a0 = 10.0 * j as f64;
+                std::iter::once(t(format!("{:.0}° to {:.0}°", a0, a0 + 10.0)))
+                    .chain(rs.directions.iter().map(|dr| match dr.gaps.iter().find(|g| (g.0 - a0).abs() < 0.1) {
+                        Some(g) => d(format!("{:.0} px", g.1)),
+                        None => t("-"),
+                    }))
+                    .collect()
+            })
+            .collect();
+        let mut blocks = vec![Block::Table(head, rows, None)];
+        blocks.push(Block::Sentence(vec![t("Every row is the same 10° on the sky; the columns are 8 directions around the pole, 45° of hour angle apart. The pixel gap changes with the distance from the pole and around the same ring: that is the projection of the camera, not the sky.")]));
+        if let (Some(pm), Some(p90)) = (rs.pairs_median_pct, rs.pairs_p90_pct) {
+            blocks.push(Block::Sentence(vec![
+                t("Measured: the same two stars, at the same distance on the sky over the run (spread under 0.3°), change their pixel distance by "),
+                m(format!("{} %", num(pm, 1))),
+                t(" (median of the pairs) and up to "),
+                m(format!("{} %", num(p90, 1))),
+                t(" (90 % of the pairs) as they cross the frame."),
+            ]));
+        }
+        if !rs.equirect_scale.is_empty() {
+            blocks.push(Block::Table(
+                vec!["altitude".into(), "px per degree along the ring (W / 360 / cos alt)".into(), "px per degree across (H / 180)".into()],
+                rs.equirect_scale.iter().map(|e| vec![t(format!("{:.0}°", e.0)), d(format!("{:.2}", e.1)), d(format!("{:.2}", e.2))]).collect(),
+                None,
+            ));
+        }
+        blocks.push(Block::Sentence(vec![t("The same 10° rings: uneven in the frame, even when laid out by angle (the declination layout).")]));
+        out.push(Section { title: "Ring spacing".into(), what: "Rings every 10° from the fitted pole, and the pixel gap between neighbouring rings.".into(), blocks, details: vec![] });
+    }
+
     // 4. pole and latitude
     let which = match a.sky.south {
         Some(true) => "south celestial pole",

@@ -21,3 +21,4 @@ pub mod mount_synth;
 pub mod sphere;
 pub mod tracks;
 pub mod scenes;
+pub mod rings;
