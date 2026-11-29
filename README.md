@@ -803,6 +803,32 @@ Screenshots of the window, rendered offscreen:
 STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<folder> cargo test --release screenshots -- --ignored
 ```
 
+## References
+
+The methods below are used in the code. Each entry names where it is used.
+
+- Bennett, G. G. (1982). The calculation of astronomical refraction in marine navigation. *Journal of Navigation*, 35(2), 255-259. (Refraction at the pole's altitude, horizon section.)
+- Bigün, J., & Granlund, G. H. (1987). Optimal orientation detection of linear symmetry. *Proceedings of the First International Conference on Computer Vision*, 433-438. (Structure tensor: streak direction in photos and the slope test.)
+- Branch, M. A., Coleman, T. F., & Li, Y. (1999). A subspace, interior, and conjugate gradient method for large-scale bound-constrained minimization problems. *SIAM Journal on Scientific Computing*, 21(1), 1-23. (Trust-region least squares, ported from SciPy's `least_squares`.)
+- Brown, D. C. (1966). Decentering distortion of lenses. *Photogrammetric Engineering*, 32(3), 444-462. (Brown lens rule.)
+- Efron, B. (1979). Bootstrap methods: Another look at the jackknife. *The Annals of Statistics*, 7(1), 1-26. (Resampled spread of the pole and the latitude.)
+- Fischler, M. A., & Bolles, R. C. (1981). Random sample consensus: A paradigm for model fitting with applications to image analysis and automated cartography. *Communications of the ACM*, 24(6), 381-395. (RANSAC: horizon plane, mount-to-fixed rotations.)
+- Hoffleit, D., & Warren, W. H., Jr. (1991). *The Bright Star Catalogue* (5th rev. ed.). NASA Astronomical Data Center. (Catalog star check.)
+- Kannala, J., & Brandt, S. S. (2006). A generic camera model and calibration method for conventional, wide-angle, and fish-eye lenses. *IEEE Transactions on Pattern Analysis and Machine Intelligence*, 28(8), 1335-1340. (Polynomial lens rule.)
+- Lieske, J. H., Lederle, T., Fricke, W., & Morando, B. (1977). Expressions for the precession quantities based upon the IAU (1976) system of astronomical constants. *Astronomy and Astrophysics*, 58, 1-16. (Precession of catalog positions.)
+- Lucas, B. D., & Kanade, T. (1981). An iterative image registration technique with an application to stereo vision. *Proceedings of the 7th International Joint Conference on Artificial Intelligence*, 674-679. (Feature tracking on the ground, mount to fixed.)
+- Rodrigues, O. (1840). Des lois géométriques qui régissent les déplacements d'un système solide dans l'espace. *Journal de Mathématiques Pures et Appliquées*, 5, 380-440. (Rotation of a direction about an axis.)
+- Schwarz, G. (1978). Estimating the dimension of a model. *The Annals of Statistics*, 6(2), 461-464. (Information criterion for the choice of lens rule.)
+- Shi, J., & Tomasi, C. (1994). Good features to track. *Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition*, 593-600. (Feature selection on the ground, mount to fixed.)
+- Lensfun contributors. *Lensfun: Lens correction database* [Data and software]. https://github.com/lensfun/lensfun (CC BY-SA 3.0 data; optional lens database check.)
+
+### Related work
+
+These papers calibrate all-sky cameras by matching catalog stars. Star Trails' optional catalog check works the same way; its default footage-only route uses the star motion alone.
+
+- Antuña-Sánchez, J. C., Román, R., Bosch, J. L., et al. (2022). ORION software tool for the geometrical calibration of all-sky cameras. *PLoS ONE*, 17(3), e0265959. https://doi.org/10.1371/journal.pone.0265959
+- Kapali, S., Henderson, M. P., Riccobono, J., Migliozzi, M. A., & Kerr, R. B. (2025). Auto-Cal: Automated and continuous geo-referencing of all-sky imagers using fisheye lens modeling and star tracks. arXiv:2508.17146.
+
 ## Footage credit
 
 The sample images and the checks above use ESO footage:
