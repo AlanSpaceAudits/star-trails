@@ -952,6 +952,32 @@ impl LensFit {
     }
 }
 
+/// Pairs matched by the predicted position: each head of entry k turned by `a_step` about `s` is matched to the nearest
+/// head of entry k + step within `radius`, mutual (sparse cadence: stars move further than the pair distance between
+/// frames; Kapali et al., 2025, Sec. 4.2.1, cadence up to 15 min).
+pub fn predicted_pairs(heads: &[Vec<(f64, f64)>], d: &Detect, cam: &Cam, s: V3, a_step: f64, radius: f64) -> Vec<[f64; 4]> {
+    let mut out = vec![];
+    let mut k = 0;
+    while k + d.step < heads.len() {
+        let (a, b) = (&heads[k], &heads[k + d.step]);
+        k += 3;
+        if a.len() < 5 || b.len() < 5 {
+            continue;
+        }
+        let pred: Vec<(f64, f64)> = a.iter().map(|p| turn(cam, s, a_step, p.0, p.1)).collect();
+        let fwd = nearest(b, &pred, radius);
+        let back = nearest(&pred, b, radius);
+        for (i, j) in fwd.iter().enumerate() {
+            if let Some(j) = *j {
+                if back[j] == Some(i) {
+                    out.push([a[i].0, a[i].1, b[j].0, b[j].1]);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Pole of each of `n` windows of the heads (equal numbers of entries), fitted from the window's pairs with `hold`
 /// (the lens held) from `q`: (first entry, end entry, visible pole). Windows with fewer than 300 pairs are left out.
 pub fn window_poles(heads: &[Vec<(f64, f64)>], d: &Detect, m: Model, hold: Hold, q: &[f64], n: usize) -> Vec<(usize, usize, V3)> {
@@ -1026,6 +1052,36 @@ pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn predicted_pairs_follow_fast_stars() {
+        // stars turning 5 deg per frame about a pole near the lens axis: up to ~30 px per frame, beyond the pair distance
+        let cam = Fisheye { cx: 512.0, cy: 512.0, k: 330.0, model: Lens::Equidistant };
+        let pole = normalize([0.2, 0.1, 1.0]);
+        let mut rng = crate::slope::NpRng::new(4);
+        let stars: Vec<V3> = (0..250)
+            .map(|_| {
+                let z = rng.uniform(0.3, 1.0);
+                let ph = rng.uniform(0.0, std::f64::consts::TAU);
+                [(1.0 - z * z).sqrt() * ph.cos(), (1.0 - z * z).sqrt() * ph.sin(), z]
+            })
+            .collect();
+        let a = 5f64.to_radians();
+        let heads: Vec<Vec<(f64, f64)>> = (0..10)
+            .map(|t| stars.iter().map(|&v| crate::camera::rotate(v, pole, a * t as f64)).filter(|v| v[2] > 0.05).map(|v| { let p = cam.pix(v); (p.0, p.1) }).collect())
+            .collect();
+        let d = Detect { step: 1, ..Detect::new(1024.0, 1) };
+        // the true rotation, slightly off (as from a first fit)
+        let s2 = normalize([0.21, 0.1, 1.0]);
+        let p = predicted_pairs(&heads, &d, &Cam::Fisheye(cam), s2, a * 1.01, 3.0);
+        assert!(p.len() > 300, "{}", p.len());
+        // each pair is one star one frame apart: the turn about the true pole is a
+        let ok = p.iter().filter(|q| {
+            let (v0, v1) = (cam.ray(q[0], q[1]), cam.ray(q[2], q[3]));
+            (crate::camera::angle(v0, pole) - crate::camera::angle(v1, pole)).abs() < 0.01
+        }).count();
+        assert!(ok as f64 > 0.98 * p.len() as f64, "{ok} of {}", p.len());
+    }
 
     #[test]
     fn window_poles_see_a_move() {

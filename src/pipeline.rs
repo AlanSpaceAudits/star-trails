@@ -741,21 +741,30 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let turn_held = o.interval.map(|t| (t * d.step as f64 / 86164.1 * std::f64::consts::TAU).abs());
         let hold = track::Hold { center: if o.center_on_circle { circ.map(|c| (c.0, c.1)) } else { None }, turn: turn_held, scale: None, extras: false };
         let mut boot_hold = track::Hold { scale: None, ..hold };
+        let mut sparse = false;
         let held_lens = match &o.lens_from { Some(p) => Some(lens_from_json(p)?), None => None };
         stack_gray = Some((sc.stack.clone(), sc.w, sc.h));
         view_frame = sc.last_used;
         heads_total = sc.heads.iter().map(|v| v.len()).sum();
         if o.step.is_none() {
             // keep the step times the median motion of a star per frame under half the pair distance
-            let p1 = track::pairs(&sc.heads, &Detect { step: 1, ..d });
-            let mv: Vec<f64> = p1.iter().map(|q| (q[2] - q[0]).hypot(q[3] - q[1])).collect();
+            let mut p1 = track::pairs(&sc.heads, &Detect { step: 1, ..d });
+            let mut mv: Vec<f64> = p1.iter().map(|q| (q[2] - q[0]).hypot(q[3] - q[1])).collect();
+            // stars that move more than half the pair distance per frame (minutes between frames): look further
+            if mv.len() > 100 && crate::imgproc::percentile(&mv, 50.0) > 0.5 * d.max_dist {
+                d.max_dist = (d.max_dist * 3.0).min(0.25 * d.side);
+                sparse = true;
+                p1 = track::pairs(&sc.heads, &Detect { step: 1, ..d });
+                mv = p1.iter().map(|q| (q[2] - q[0]).hypot(q[3] - q[1])).collect();
+                notes.push(format!("Stars move about half the pair distance or more between frames: pairs are sought within {:.0} px and matched again by the predicted position after the first fit.", d.max_dist * d.factor as f64));
+            }
             if mv.len() > 100 {
                 let med = crate::imgproc::percentile(&mv, 50.0).max(1e-3);
                 d.motion = med;
                 d.step = ((0.5 * d.max_dist / med).floor() as usize).clamp(1, 5);
             }
         }
-        let pr = track::pairs(&sc.heads, &d);
+        let mut pr = track::pairs(&sc.heads, &d);
         // ponytail: study hook, writes the pairs and the circle for offline refits
         if let Ok(path) = std::env::var("STAR_TRAILS_DUMP_PAIRS") {
             let _ = std::fs::write(path, serde_json::to_string(&serde_json::json!({"w": dw, "h": dh, "circle": circ, "step": d.step, "pairs": pr})).unwrap_or_default());
@@ -848,6 +857,21 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             } else {
                 (fits[best].fit.clone(), Model::Fisheye(fits[best].model))
             }
+        };
+        // sparse cadence: match the heads again where the first fit predicts them, then fit again from it
+        let t = if sparse {
+            let radius = (3.0 * t.median_px).max(1.5);
+            let p2 = track::predicted_pairs(&sc.heads, &d, &t.cam, t.s, t.a, radius);
+            match (p2.len() >= pr.len().min(500)).then(|| track::fit_held(&p2, model, boot_hold, &[t.q.clone()])) {
+                Some(Ok(t2)) => {
+                    notes.push(format!("{} pairs matched by the predicted position (within {:.1} px); fitted again.", p2.len(), radius * fd));
+                    pr = p2;
+                    t2
+                }
+                _ => t,
+            }
+        } else {
+            t
         };
         let full = scale_cam(&t.cam, fd, w, h);
         progress("latitude: bootstrap of the pole (50 resamples)", 0.55);
