@@ -149,7 +149,11 @@ A result that misleads is worse than none. The results say "No verdict: the fit 
 - the pole lies at the frame edge and no image circle was found.
 
 There is also no fixed-or-drifting verdict when the slope of the real trails could not be measured,
-or when a control sky does not behave as a control (its slope is not near 0, too few of its stars remain, or its rotation test misses).
+or when a slope control does not behave as a control (the fixed sky's slope is not near 0, the drifting sky's not near 0.25, or too few of their pixels remain).
+Each comparison stands on its own controls: when the controls of the rotation test do not behave (too few of their stars, or a drift that cannot miss,
+as in a narrow field the drifting stars leave), only the rotation test is left out, with the note "rotation test not usable in this field",
+and the verdict rests on the slope test. The rotation test counts a star only while it is in the frame: a head whose predicted place
+leaves the frame is not tried, for the footage and the controls alike.
 
 ### When the latitude can be measured
 
@@ -168,7 +172,18 @@ The pole angle from the lens axis is still shown, and the camera-up latitude is 
 
 ### Mirrored footage
 
-The motion alone cannot show a mirror: a mirrored southern sky turns like a northern one.
+The motion alone cannot show a mirror, on any model: a mirrored southern sky turns like a northern one, and every number from the
+motion is the same for both except the hemisphere label. Only a pattern on the sky with a handedness can tell them apart.
+
+**Mirror check** (on by default, in both modes). After the fit, the pattern of the bright stars is compared with a star catalogue
+under four hypotheses (north or south pole, mirrored or not), the vote and match of the catalog check without its lens fits.
+It only reports, at the top of the results:
+"Mirror check: the star pattern says this footage is mirrored left to right (south pole, mirrored; N stars matched). The analysis below uses the footage as given. Turn on 'mirrored' (--mirrored) to flip it."
+It changes nothing: the footage-only results stay as the footage gives them. In the window a "Flip and re-run" button sets "mirrored" and runs again;
+on the command line the hint names the flag. When the vote is not clear (fewer than 8 matched stars, or not twice the next hypothesis) the line says so.
+The JSON holds `mirror_check`: the verdict, the matched stars of each hypothesis, the brightest matched stars and the seconds it took.
+`--no-mirror-check` skips it.
+
 When a typed latitude and the sense of rotation point to different hemispheres, the results say "the footage may be mirrored, or the latitude sign is wrong".
 Use `--mirrored` (or the checkbox) to flip the frames.
 

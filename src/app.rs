@@ -104,6 +104,7 @@ struct App {
     /// Scroll offset to apply once to the results page.
     results_scroll: Option<f32>,
     play: Option<crate::play_ui::Play>,
+    flip_request: std::cell::Cell<bool>,
     /// Tracked (equatorial mount) footage: converted to the fixed view before the analysis.
     from_mount: bool,
     mount: Option<crate::mount_ui::MountView>,
@@ -151,6 +152,7 @@ impl Default for App {
             picker: None,
             results_scroll: None,
             play: None,
+            flip_request: Default::default(),
             from_mount: false,
             mount: None,
             mount_busy: false,
@@ -458,7 +460,7 @@ impl App {
             ui.label("Footage");
             ui.checkbox(&mut self.mirrored, "mirrored (flip left to right)");
             ui.end_row();
-            ui.label("Photo: pole in view");
+            let r = ui.label("Photo: pole in view");
             egui::ComboBox::from_id_salt("pole")
                 .selected_text(match self.pole {
                     None => "not known",
@@ -469,7 +471,9 @@ impl App {
                     ui.selectable_value(&mut self.pole, None, "not known");
                     ui.selectable_value(&mut self.pole, Some(false), "north");
                     ui.selectable_value(&mut self.pole, Some(true), "south");
-                });
+                })
+                .response
+                .labelled_by(r.id);
             ui.end_row();
             field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
             field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");
@@ -594,6 +598,14 @@ impl App {
         area.show(ui, |ui| {
             let b = star_trails::results::badge(a);
             ui.label(RichText::new(b.0).strong().size(16.0).color(col(b.1)));
+            if let Some((l, mirrored)) = star_trails::results::mirror_line(a) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(l).color(Color32::from_rgb(255, 184, 28)));
+                    if mirrored && !a.mirrored && ui.button("Flip and re-run").clicked() {
+                        self.flip_request.set(true);
+                    }
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 for (l, s) in LEGEND {
                     ui.label(RichText::new("■").monospace().color(col(s)));
@@ -718,6 +730,11 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // "Flip and re-run" from the mirror check line: set mirrored and run again
+        if self.flip_request.take() && !self.busy {
+            self.mirrored = true;
+            self.start(&ctx);
+        }
         self.poll(&ctx);
         if let Some(rx) = &self.picker {
             match rx.try_recv() {
