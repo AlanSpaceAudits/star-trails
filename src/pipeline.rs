@@ -249,6 +249,17 @@ pub struct LatChecks {
     /// Latitudes of the lens rules whose median miss is within 10 % of the best: (rule, latitude).
     pub rules: Vec<(String, f64)>,
     pub rule_range: Option<(f64, f64)>,
+    /// Latitude with the refit trim off and with one limit for all pairs: (choice, latitude).
+    pub trims: Vec<(String, f64)>,
+    /// Lowest and highest latitude over the lens rules within 10 %, the centre held and fitted, and the trim choices.
+    pub method_range: Option<(f64, f64)>,
+    /// Stated uncertainty: the bootstrap sd and half the method range, added in quadrature.
+    pub total_sd: Option<f64>,
+    /// How far the heads reach from the lens axis around it: (cosine amplitude deg, image angle of the far side deg,
+    /// mean reach deg) from 12 sectors.
+    pub edge_tilt: Option<(f64, f64, f64)>,
+    /// Shown when the edge of the sky with trails is lopsided about the lens axis.
+    pub up_warning: Option<String>,
     /// Turn per frame from the fit and from the timing, degrees, when an interval is given.
     pub turn_fit_deg: Option<f64>,
     pub turn_timing_deg: Option<f64>,
@@ -345,6 +356,65 @@ impl Drop for TempDir {
 }
 
 pub type Progress<'a> = &'a (dyn Fn(&str, f32) + Sync);
+
+/// One night of a `--batch` run: clip name, latitude (None when not measurable), stated ± and why not measurable.
+pub struct BatchRow {
+    pub clip: String,
+    pub lat: Option<f64>,
+    pub pm: Option<f64>,
+    pub why: String,
+}
+
+/// Summary of the nights of one camera: per-night lines, then the spread; flags nights that disagree by over 2 deg.
+pub fn batch_summary(rows: &[BatchRow]) -> (Vec<String>, bool) {
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|r| match r.lat {
+            Some(l) => format!("{:40} {:>9.3}°{}", r.clip, l, r.pm.map_or(String::new(), |p| format!(" ± {p:.2}°"))),
+            None => format!("{:40}   no latitude: {}", r.clip, r.why),
+        })
+        .collect();
+    let l: Vec<f64> = rows.iter().filter_map(|r| r.lat).collect();
+    let mut flag = false;
+    if l.len() >= 2 {
+        let (lo, hi) = (l.iter().cloned().fold(f64::INFINITY, f64::min), l.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+        let mut v = l.clone();
+        v.sort_by(f64::total_cmp);
+        out.push(format!("{} nights with a latitude: median {:.3}°, from {:.3}° to {:.3}° ({:.2}° apart)", l.len(), v[v.len() / 2], lo, hi, hi - lo));
+        if hi - lo > 2.0 {
+            flag = true;
+            out.push("The nights disagree by more than 2°: one fixed camera should give the same latitude every night. Check the camera (moved, tilted, refocused) and the nights' quality before using any of them.".into());
+        }
+    } else {
+        out.push(format!("{} night(s) with a latitude: no spread to compare", l.len()));
+    }
+    (out, flag)
+}
+
+/// Reach of the heads from the lens axis around it: in 12 sectors of image angle, the 95th percentile of the angle from
+/// the lens axis; a cosine fitted to the sectors gives (amplitude, image angle of the far side, mean), degrees. Only
+/// when the covered field reaches 85 deg or more from the lens axis.
+pub fn edge_tilt(f: &Fisheye, pts: &[(f64, f64)], lim: f64) -> Option<(f64, f64, f64)> {
+    if lim < 85f64.to_radians() {
+        return None;
+    }
+    let mut sec: Vec<Vec<f64>> = vec![vec![]; 12];
+    for p in pts.iter().step_by((pts.len() / 200_000).max(1)) {
+        let (dx, dy) = (p.0 - f.cx, p.1 - f.cy);
+        let k = ((dy.atan2(dx).to_degrees().rem_euclid(360.0) / 30.0) as usize).min(11);
+        sec[k].push(f.theta_at(dx.hypot(dy)).to_degrees());
+    }
+    let rows: Vec<(f64, f64)> = sec.iter().enumerate().filter(|(_, v)| v.len() >= 30).map(|(k, v)| (((k as f64 + 0.5) * 30.0).to_radians(), crate::imgproc::percentile(v, 95.0))).collect();
+    if rows.len() < 8 {
+        return None;
+    }
+    // least squares of t = a + b cos(az) + c sin(az)
+    let n = rows.len() as f64;
+    let a = rows.iter().map(|r| r.1).sum::<f64>() / n;
+    let b = rows.iter().map(|r| (r.1 - a) * r.0.cos()).sum::<f64>() * 2.0 / n;
+    let c = rows.iter().map(|r| (r.1 - a) * r.0.sin()).sum::<f64>() * 2.0 / n;
+    Some((b.hypot(c), c.atan2(b).to_degrees().rem_euclid(360.0), a))
+}
 
 /// Camera with its pixel scale multiplied by `f` (for an image of a different size).
 pub fn scale_cam(cam: &Cam, f: f64, w: usize, h: usize) -> Cam {
@@ -615,6 +685,21 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                     }
                 }
             }
+            // the trim choice of the refit: none, and one limit for all pairs (the default is a limit per ring)
+            let main_mode = track::TRIM_MODE.load(std::sync::atomic::Ordering::Relaxed);
+            for (mode, name) in [(0u8, "no trim"), (1, "one limit for all pairs")] {
+                track::TRIM_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(f4) = track::fit_from(&pr, chosen, &[fits[best].fit.q.clone()]) {
+                    lat_checks.trims.push((name.to_string(), lat_of(&f4)));
+                }
+            }
+            track::TRIM_MODE.store(main_mode, std::sync::atomic::Ordering::Relaxed);
+            let mut all: Vec<f64> = lr.clone();
+            all.push(lat_of(&fits[best].fit));
+            all.extend(lat_checks.center_held);
+            all.extend(lat_checks.center_free);
+            all.extend(lat_checks.trims.iter().map(|t| t.1));
+            lat_checks.method_range = Some((all.iter().cloned().fold(f64::INFINITY, f64::min), all.iter().cloned().fold(f64::NEG_INFINITY, f64::max)));
             if let Some(t) = turn_held {
                 lat_checks.interval_s = o.interval;
                 lat_checks.turn_timing_deg = Some(t.to_degrees() / d.step as f64);
@@ -725,6 +810,18 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         sky.dec_top = t;
     }
     let lat_est = Some(LatEstimate::new(s, sky.south, &boot, boot_method));
+    // a camera that does not point straight up sees the edge of the sky further from the lens axis on one side
+    if let (Cam::Fisheye(f), Some(dd)) = (cam, detect.as_ref()) {
+        let pts: Vec<(f64, f64)> = heads.iter().flatten().map(|p| (p.0 * dd.factor as f64, p.1 * dd.factor as f64)).collect();
+        lat_checks.edge_tilt = edge_tilt(&f, &pts, lim);
+        if let Some((amp, az, _)) = lat_checks.edge_tilt.filter(|t| t.0 > 5.0) {
+            lat_checks.up_warning = Some(format!(
+                "The camera may not point straight up: the trails reach {:.0}° further from the lens axis toward image angle {:.0}° than on the opposite side (a tilt of the camera, or terrain on one side). The latitude from the camera-up rule is off by up to the tilt.",
+                2.0 * amp,
+                az
+            ));
+        }
+    }
     // both ends of the axis: the far end near the covered sky turns on the two-pole layout and the split fit
     let field_known = kind == Kind::Panorama || photo.as_ref().is_none_or(|p| p.circle.is_some() || o.fov.is_some());
     let mut two_pole = crate::twopole::ends(&cam, &sky, w, h, field_known, sky::lat_from_axis(s));
@@ -793,13 +890,17 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         if !two_pole.active && (px < edge || py < edge || px > w as f64 - edge || py > h as f64 - edge) {
             why.push("the pole lies at the edge of the frame".to_string());
         }
-        let rule_spread = lat_checks.rule_range.map_or(0.0, |(a, b)| b - a);
-        let centre_spread = match (lat_checks.center_held, lat_checks.center_free) {
-            (Some(a), Some(b)) => (a - b).abs(),
-            _ => 0.0,
-        };
-        if rule_spread > 3.0 || centre_spread > 3.0 {
-            why.push("the lens rules or the two centre fits give latitudes more than 3° apart".to_string());
+        let method_spread = lat_checks.method_range.map_or(0.0, |(a, b)| b - a);
+        if method_spread > 2.0 {
+            let hint = if lat_checks.center_held.is_some() && !o.center_on_circle { " (with --center-from circle the lens centre is held on the image circle)" } else { "" };
+            why.push(format!("the lens rules, the centre held or fitted and the trim choices give latitudes {method_spread:.1}° apart, over 2°{hint}"));
+        }
+        if let (Some(e), Some((lo, hi))) = (lat_est.as_ref(), lat_checks.method_range) {
+            lat_checks.total_sd = Some(e.sd_deg.hypot((hi - lo) / 2.0));
+        }
+        // a 1 sd spread above 1 deg puts the 95 % range over more than 4 deg: the footage does not fix the latitude
+        if let Some(e) = lat_est.as_ref().filter(|e| e.sd_deg > 1.0) {
+            why.push(format!("the resampled pairs give latitudes ± {:.1}° apart (1 sd), above 1°", e.sd_deg));
         }
         if !why.is_empty() {
             lat_checks.not_measurable = Some(why.join("; "));

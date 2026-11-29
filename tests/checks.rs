@@ -194,3 +194,13 @@ fn explicit_kind_and_photo_pole() {
     }
     assert_eq!(star_trails::sky::Sky::new(&cam, s, None, Some(30.0), Some(true), 1.5).south, Some(true));
 }
+
+#[test]
+fn batch_flags_nights_that_disagree() {
+    use star_trails::pipeline::{batch_summary, BatchRow};
+    let row = |c: &str, l: Option<f64>| BatchRow { clip: c.into(), lat: l, pm: Some(0.2), why: if l.is_none() { "the fit is not good enough".into() } else { String::new() } };
+    let (_, flag) = batch_summary(&[row("a", Some(49.1)), row("b", Some(49.6)), row("c", None)]);
+    assert!(!flag);
+    let (lines, flag) = batch_summary(&[row("a", Some(43.7)), row("b", Some(53.5))]);
+    assert!(flag && lines.iter().any(|l| l.contains("9.80° apart")), "{lines:?}");
+}

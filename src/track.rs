@@ -937,9 +937,12 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle
 }
 
 impl LensFit {
-    /// Median miss raised by 5 % for each lens parameter beyond the scale.
+    /// Bayesian information criterion of the fit, with the scale of the misses taken from the median miss:
+    /// 2n residuals (x and y of n pairs) give 4n ln(median miss) + (extra lens parameters) ln(2n). Lower is better.
+    /// An extra parameter is kept when it lowers the miss by more than chance does with that many pairs.
     pub fn score(&self) -> f64 {
-        self.fit.median_px * 1.05f64.powi(self.model.extra() as i32)
+        let n = self.fit.pairs.max(1) as f64;
+        4.0 * n * self.fit.median_px.max(1e-9).ln() + self.model.extra() as f64 * (2.0 * n).ln()
     }
 }
 

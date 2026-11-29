@@ -383,7 +383,20 @@ pub fn fit_panorama(gray: &[u8], w: usize, h: usize, masks: &[[f64; 4]]) -> Resu
             .filter(|(c, r)| c.is_finite() && r.x[0].abs() > 0.05 * w as f64 / PI && r.x[0].abs() < 20.0 * w as f64)
             .min_by(|a, b| a.0.total_cmp(&b.0));
         let Some((_, r0)) = best else { continue };
-        let r = lm::solve_opts(res, &r0.x, opts);
+        let mut r = lm::solve_opts(res, &r0.x, opts);
+        // texture that is not sky (rock, foliage, borders, text) has directions unrelated to the turn: fit again twice
+        // on the points that miss by less than 3 x the median (at least 2 deg)
+        let mut kept = pts.clone();
+        for _ in 0..2 {
+            let e: Vec<f64> = res_on(&kept, &r.x).iter().map(|v| v.clamp(-1.0, 1.0).asin().abs().to_degrees()).collect();
+            let lim = (3.0 * percentile(&e, 50.0)).max(2.0);
+            let k2: Vec<(f64, f64, f64)> = kept.iter().zip(&e).filter(|(_, e)| **e < lim).map(|(p, _)| *p).collect();
+            if k2.len() < 50 || k2.len() == kept.len() {
+                break;
+            }
+            kept = k2;
+            r = lm::solve_opts(|q: &[f64]| res_on(&kept, q), &r.x, opts);
+        }
         let cost = lm::robust_cost(&r.fun, &opts);
         let e: Vec<f64> = r.fun.iter().map(|v| v.clamp(-1.0, 1.0).asin().abs().to_degrees()).collect();
         let cam = cam_of(rule, &r.x);
@@ -394,8 +407,8 @@ pub fn fit_panorama(gray: &[u8], w: usize, h: usize, masks: &[[f64; 4]]) -> Resu
             s: axis(r.x[2], r.x[3]),
             u: r.x[2],
             w: r.x[3],
-            points: pts.len(),
-            lens_from: format!("panorama, {} rule; scale and horizon row fitted from the streaks", rule.name()),
+            points: kept.len(),
+            lens_from: format!("panorama, {} rule; scale and horizon row fitted from the streaks; {} of {} streak points kept after leaving out those that miss by over 3 × the median", rule.name(), kept.len(), pts.len()),
             circle: None,
             cost,
             median_deg: med,
@@ -403,7 +416,7 @@ pub fn fit_panorama(gray: &[u8], w: usize, h: usize, masks: &[[f64; 4]]) -> Resu
             p90_deg: percentile(&e, 90.0),
             by_radius: vec![],
             resid_deg: e,
-            pts: pts.clone(),
+            pts: kept,
         });
     }
     if fits.is_empty() {

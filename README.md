@@ -157,10 +157,11 @@ Latitude = 90° − (angle of the pole from the lens axis) needs a camera that p
 The results say "Latitude: not measurable from this framing (the camera does not point straight up)" and give the reason when:
 
 - the lens rule is rectilinear or Brown (a normal lens cannot reach the horizon), or the field across the frame is under 120°,
-- the lens rule is stereographic: it maps every circle on the sky to a circle in the image, so the motion of the stars fits many pole angles and scales equally well,
+- the lens rule is stereographic: it maps every circle on the sky to a circle in the image, so a turn of the sky is a Möbius map of the image with two fixed points (the pole and the far end). With the centre free, a one-parameter family of centres and scales gives the same motion, each with its own pole angle. With the centre held on the image circle (`--center-from circle`) the scale is fixed and the latitude can be read: on synthetic stereographic footage at 30° S, 30.03° S held, against a gate with the centre free,
 - the pole lies at the edge of the frame (not in the two-pole mode, see [Near the equator](#near-the-equator)),
 - one photo has no image circle and no `--fov`, so the lens field is not measured,
-- the lens rules, or the fits with the centre held and fitted, give latitudes more than 3° apart.
+- the method choices give latitudes more than 2° apart: the lens rules within 10 % of the best miss, the centre held on the image circle and fitted, and the refit trim (a limit per ring, one limit for all pairs, none),
+- the resampled pairs give a spread over 1° (1 sd): the 95 % range is then wider than 4°.
 
 A camera aimed at the pole gives the direction of the pole, but not its height above the horizon, unless the horizon is in view.
 The pole angle from the lens axis is still shown, and the camera-up latitude is kept under Details.
@@ -202,13 +203,28 @@ The catalogue is in the public domain.
 
 ### How firmly the footage fixes the latitude
 
-The ± of the latitude covers only the resampling of the star pairs. Two more checks are shown:
+The stated ± adds two parts in quadrature: the spread of 50 resamples of the star pairs (1 sd), and half the spread of the latitudes
+from the method choices. The method choices are shown one by one:
 
 - the latitudes of all lens rules whose median miss is within 10 % of the best,
-- the latitude with the lens centre held on the image circle and with it fitted from the stars.
+- the latitude with the lens centre held on the image circle and with it fitted from the stars,
+- the latitude with the refit trim off and with one limit for all pairs (the default is a limit per ring).
+
+Over 2° between the method choices, or over 1° (1 sd) from the resampling, and no latitude is given.
+
+A camera that does not point straight up sees the edge of the sky further from the lens axis on one side.
+In 12 sectors around the lens axis the 95th percentile of the angle of the star heads from the axis is taken, and a cosine is fitted.
+When its amplitude is over 5° (the two sides more than 10° apart) the results say "The camera may not point straight up".
+Terrain on one side does the same, so this is a warning, not a gate. On synthetic footage the amplitude is 2.2° level, 3.3° at a 6° tilt and 7.2° at a 12° tilt.
 
 When either range is wider than 1° (and not over 3°), the results say in amber: "The footage does not pin the lens down; the latitude range is A to B."
 All latitudes assume the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees.
+
+### Nights of one camera
+
+`star-trails analyze FOLDER --batch` runs every video in the folder (one per night of one fixed camera) and lists the latitude of each
+night with its ±, then the median and the spread (`OUT/batch_summary.csv`, each night's outputs in `OUT/NAME`).
+One fixed camera should give the same latitude every night: nights more than 2° apart are flagged.
 
 ## Footage only, and optional checks
 
@@ -296,6 +312,8 @@ The row gives the altitude through a vertical rule, with u = (horizon row − y)
 | Mercator | altitude = 2 atan(exp u) − 90° |
 
 For each rule the scale f, the horizon row and the pole are fitted to the streak directions (structure tensor, as for one photo).
+Texture that is not sky (rock, foliage, borders, text) has directions unrelated to the turn: the fit is made again twice on the points
+that miss by less than 3 × the median (at least 2°), and the results give how many points were kept.
 The rule with the lowest median miss is used; the results list all three.
 The image need not span 360°. `--mask X,Y,W,H` leaves out a stitching seam, a watermark or a border.
 
@@ -306,17 +324,12 @@ The horizon check measures that tilt when enough clear horizon is in view, and t
 The results give both ends of the axis with their altitudes and columns, the same two ends fitted from each half of the sky
 with their azimuth separation (180° when both halves agree on one axis), and the columns where the celestial equator crosses the horizon.
 
-Sample: Lake Turkana, Kenya, 2° N (J. C. Casado, 2013; two fisheyes stitched, 1682 × 560 px, watermark masked):
+| Panorama | Rule, median miss | Ends of the axis | Each half alone | Latitude | Listed |
+|---|---|---|---|---|---|
+| Lake Turkana, Kenya (J. C. Casado, 2013; watermark masked) | equirectangular, 2.05° | ±1.82° | +1.14° / −2.14°, 179.62° apart | 1.82° ± 0.04° | about 2° N |
+| Equatorial Kenya (L. Zimmerman, 2002) | cylindrical, 1.41° | ±0.19° | +0.08° / −0.28°, 179.70° apart | 0.19° ± 0.03° | about 0° |
 
-| | Result |
-|---|---|
-| Vertical rule | equirectangular (median miss 3.11°; Mercator 5.13°, cylindrical 9.06°) |
-| Horizon row, scale | 456.7 px, 377.6 px per radian (255° across) |
-| Ends of the axis | x 266 and 1,452 px, at +0.61° and −0.61° altitude |
-| Each half fitted alone | +0.10° and −1.58°, 179.77° apart in azimuth |
-| Latitude from the stars | 0.61° ± 0.08° (north or south not known) |
-| Celestial equator on the horizon | x 859 px |
-| Horizon | not enough clear horizon to measure the tilt (trees and lights) |
+The hemisphere is not known from one image.
 
 ## The horizon
 
@@ -590,7 +603,7 @@ Any lens with a centre (cx, cy) and a scale k in pixels. The distance r from the
 | Brown (normal lens with radial distortion) | k u(1 + p1 u² + p2 u⁴), u = tan θ | u(1 + p1 u² + p2 u⁴) = r / k, θ = atan u | Newton iteration | 5 |
 
 The lens parameters are cx, cy, k and the extras (k1, k2 or p1, p2), all fitted from the stars.
-With `--lens auto` every rule is fitted and the lowest median miss wins, but each extra lens parameter has to lower the miss by 5 % to count.
+With `--lens auto` every rule is fitted and the rule with the lowest information criterion wins: 4n ln(median miss) + (extra lens parameters) × ln(2n), for n pairs (the Bayesian information criterion of 2n residuals, with the scale of the misses taken from the median miss). An extra parameter counts when it lowers the miss by more than chance does with that many pairs.
 The fit starts at the image circle when one is found, else at the frame centre with the frame edge at 90°, and on a wide frame also at fields of 60, 90 and 120°.
 
 ```

@@ -330,7 +330,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
                     .collect();
                 blocks.push(Block::Table(vec!["lens rule".into(), "r(θ)".into(), "lens parameters".into(), "median miss".into(), "".into()], rows, Some(ch)));
                 blocks.push(Block::Sentence(vec![t(if video {
-                    format!("Median miss: how far the predicted star position lands from where the star was seen {} frames later ({px_unit}). A rule with more lens parameters is picked only when each extra parameter lowers the miss by 5 %.", a.detect.map_or(5, |x| x.step))
+                    format!("Median miss: how far the predicted star position lands from where the star was seen {} frames later ({px_unit}). A rule with more lens parameters is picked only when it lowers the miss by more than chance does with this many pairs (information criterion: 4n ln(median miss) + extra parameters × ln(2n), n pairs).", a.detect.map_or(5, |x| x.step))
                 } else {
                     "Median miss: how far, in degrees, the predicted streak direction turns from the measured one.".into()
                 })]));
@@ -467,7 +467,10 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         }
         let mut lr = vec![(
             if equirect { "Latitude from the stars".to_string() } else { "Latitude from the stars (camera pointed straight up)".to_string() },
-            vec![d(lat_text(e.deg, e.sign_known, 3)), t(" ± "), d(deg(e.sd_deg, 3)), t(format!(" (1 sd, {} resamples)", e.resamples))],
+            match a.lat.total_sd {
+                Some(u) => vec![d(lat_text(e.deg, e.sign_known, 3)), t(" ± "), d(deg(u, 2)), t(format!(" (resampling {} and the method choices below)", deg(e.sd_deg, 3)))],
+                None => vec![d(lat_text(e.deg, e.sign_known, 3)), t(" ± "), d(deg(e.sd_deg, 3)), t(format!(" (1 sd, {} resamples)", e.resamples))],
+            },
         )];
         let lc = &a.lat;
         if let Some((lo, hi)) = lc.rule_range.map(|(a, b)| if a.abs() <= b.abs() { (a, b) } else { (b, a) }) {
@@ -478,6 +481,15 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         }
         if let (Some(h), Some(fr)) = (lc.center_held, lc.center_free) {
             lr.push(("Centre held on the circle / fitted".into(), vec![d(lat_text(h, e.sign_known, 3)), t(" / "), d(lat_text(fr, e.sign_known, 3))]));
+        }
+        if !lc.trims.is_empty() {
+            lr.push(("Refit trim".into(), vec![d(lc.trims.iter().map(|t| format!("{} {}", t.0, lat_text(t.1, e.sign_known, 2))).collect::<Vec<_>>().join(", ")), t(" (default: a limit per ring)")]));
+        }
+        if let Some(w) = &lc.up_warning {
+            blocks.push(Block::Sentence(vec![d(w.clone())]));
+        }
+        if let Some(u) = lc.total_sd {
+            lr.push(("Stated ±".into(), vec![t("the resampling sd and half the spread of the method choices, added in quadrature: "), d(deg(u, 2))]));
         }
         if let (Some(tf), Some(tt)) = (lc.turn_fit_deg, lc.turn_timing_deg) {
             lr.push((
@@ -503,7 +515,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             lr[0].0 = "If the camera pointed straight up".into();
             details.push(Block::Rows(lr));
         } else if let Some(why) = &nm {
-            if why.starts_with("the fit is not good enough") || why.starts_with("the lens rules") {
+            if why.starts_with("the fit is not good enough") || why.starts_with("the lens rules") || why.starts_with("the resampled pairs") {
                 blocks.push(Block::Sentence(vec![d(format!("Latitude: not measurable: {why}."))]));
             } else {
                 blocks.push(Block::Sentence(vec![d("Latitude: not measurable from this framing (the camera does not point straight up).")]));

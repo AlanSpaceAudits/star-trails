@@ -14,7 +14,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored] [--pole north|south]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--pole north|south] [--batch]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                              [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
@@ -37,6 +37,8 @@ Usage:
   --height: camera height above a sea or flat-plain horizon in metres (horizon dip 1.76 arcmin x sqrt(h)).
   --details: also print the technical extras of each section.
   --mirrored: the footage is mirrored left to right; flip every frame first.
+  --batch: INPUT is a folder of videos, one per night, of one camera: each night is analysed (outputs in OUT/NAME),
+     then the per-night latitudes and their spread are listed (OUT/batch_summary.csv); over 2° apart is flagged.
   --video-size WxH: largest size of the videos written (playback, mount views, side by sides); default 1920x1080,
      scaled down only, aspect kept. The analysis always uses the full input resolution.
   --pole north|south: one photo: which celestial pole is in view (a photo has no sense of rotation; --lat never names it).
@@ -76,6 +78,7 @@ fn cli(a: &[String]) -> Result<(), String> {
         "analyze" => {
             let mut o = Opts::default();
             let (mut input, mut out, mut details, mut video) = (None, None, false, false);
+            let mut batch = false;
             let mut footage_only_given = false;
             let (mut soft_mount, mut from_mount, mut ground, mut mount_width) = (false, false, vec![], 1280usize);
             let mut it = a[1..].iter();
@@ -84,6 +87,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                     details = true;
                 } else if x == "--identify" {
                     o.identify = true;
+                } else if x == "--batch" {
+                    batch = true;
                 } else if x == "--video" {
                     video = true;
                 } else if x == "--software-mount" {
@@ -166,6 +171,48 @@ fn cli(a: &[String]) -> Result<(), String> {
             let out = out.unwrap_or_else(|| default_out(&input));
             let t0 = std::time::Instant::now();
             let prog = |m: &str, f: f32| eprintln!("[{:3.0}%] {m}", f * 100.0);
+            if batch {
+                // a folder of videos, one per night, of one camera
+                let mut clips: Vec<PathBuf> = std::fs::read_dir(&input)
+                    .map_err(|e| format!("--batch: {}: {e}", input.display()))?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().and_then(|x| x.to_str()).is_some_and(|x| ["mp4", "mkv", "webm", "mov", "avi", "m4v"].contains(&x.to_ascii_lowercase().as_str())))
+                    .collect();
+                clips.sort();
+                if clips.is_empty() {
+                    return Err("--batch: the folder holds no video files".into());
+                }
+                let mut rows = vec![];
+                for c in &clips {
+                    let stem = c.file_stem().and_then(|s| s.to_str()).unwrap_or("clip").to_string();
+                    eprintln!("== {stem}");
+                    match analyze(c, &o, &prog) {
+                        Ok(r) => {
+                            for p in r.write(&out.join(&stem))? {
+                                println!("wrote {}", p.display());
+                            }
+                            let nm = r.lat.not_measurable.clone().or(r.no_verdict.first().cloned());
+                            let lat = r.lat_est.as_ref().filter(|_| nm.is_none()).map(|e| e.deg);
+                            rows.push(star_trails::pipeline::BatchRow { clip: stem, lat, pm: r.lat.total_sd.or(r.lat_est.as_ref().map(|e| e.sd_deg)), why: nm.unwrap_or_default() });
+                        }
+                        Err(e) => rows.push(star_trails::pipeline::BatchRow { clip: stem, lat: None, pm: None, why: e }),
+                    }
+                }
+                let (lines, flag) = star_trails::pipeline::batch_summary(&rows);
+                std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+                let mut csv = String::from("clip,latitude_deg,plus_minus_deg,not_measurable\n");
+                for r in &rows {
+                    csv += &format!("{},{},{},\"{}\"\n", r.clip, r.lat.map_or(String::new(), |l| format!("{l:.3}")), r.pm.map_or(String::new(), |p| format!("{p:.3}")), r.why.replace('"', "'"));
+                }
+                std::fs::write(out.join("batch_summary.csv"), csv).map_err(|e| e.to_string())?;
+                println!("\nNights of one camera\n{}", lines.join("\n"));
+                println!("wrote {}", out.join("batch_summary.csv").display());
+                if flag {
+                    eprintln!("Warning: the nights disagree by more than 2°");
+                }
+                eprintln!("time {:.1} s", t0.elapsed().as_secs_f64());
+                return Ok(());
+            }
             let r = if from_mount {
                 let mo = star_trails::mount::MountOpts { lens: o.lens.unwrap_or(Lens::Rectilinear), fov: o.fov, interval: o.interval, ground, max_width: mount_width, mirror: o.mirrored, frames: o.frames, videos: true };
                 let fm = star_trails::mount::from_mount(&input, &o, &mo, &prog)?;
