@@ -238,6 +238,14 @@ from the method choices. The method choices are shown one by one:
 
 Over 2° between the method choices, or over 1° (1 sd) from the resampling, and no latitude is given.
 
+The per-track pole (below) is a second, independent pole. When it lies within 0.6° of the pole of the rotation fit, with a scatter of
+at most 3° over 40 tracks or more, and the camera is seen to point up (the edge of the sky with trails measured all round, with a
+cosine amplitude of at most 5°), these reasons no longer hold the latitude back: a field under 120°, method choices up to 5° apart,
+a resampling spread up to 1.5°. The results then say which reasons were outweighed. When the per-track pole lies more than 1° from the
+rotation-fit pole, no latitude is given whatever else passes. The limits come from an audit of the dev pool (each held-back clip against
+the error its latitude would have had); the condition that the camera is seen to point up keeps tilted cameras out, which every motion
+test passes.
+
 A camera that does not point straight up sees the edge of the sky further from the lens axis on one side.
 In 12 sectors around the lens axis the 95th percentile of the angle of the star heads from the axis is taken, and a cosine is fitted.
 When its amplitude is over 5° (the two sides more than 10° apart) the results say "The camera may not point straight up".
@@ -596,7 +604,8 @@ the view rising and falling between 20° and 70° of altitude, 90° field), then
 Start the program with no arguments, or with `star-trails gui`.
 
 1. Drop a folder of frames, an image or a video on the window, or press "Folder of frames..." or "File...".
-2. Leave Kind on auto, or choose fisheye, equirect or photo. Choose "tracked (equatorial mount) footage" for footage from a tracking mount.
+2. Leave Kind on auto, or choose fisheye, equirect, photo or panorama. Choose "tracked (equatorial mount) footage" for footage from a tracking mount.
+   Tick "mirrored" to flip the frames; the mirror check at the top of the results says when the star pattern points to a mirrored file, with a "Flip and re-run" button.
 3. Leave the latitude blank to measure it from the stars (the camera is taken as pointed straight up, so the lens axis is the zenith).
    Type it (south negative) to set the zenith from it and to see both latitudes and their difference.
 4. Press Run. The work runs in the background and the bar shows each step.
@@ -604,7 +613,7 @@ Start the program with no arguments, or with `star-trails gui`.
 
 The Results tab comes first. It reads from top to bottom: the footage, the stars found, the lens (with a worked example of θ for one pixel),
 the pole and the latitude, the rotation test, the trail slope and a verdict built from the numbers. Technical extras sit under each "Details".
-The other tabs show the input with circles of fixed declination, the 360 frame, the declination layout, the residuals of the fit,
+The other tabs show the input with circles of fixed declination, the stack, the 360 frame, the declination layout, the sky sphere, the residuals of the fit,
 the lens models, the rotation test, the slope histograms and the software mount (the frames as filmed next to the converted frames, with playback and the two stacks). The Lens field picks the lens model (auto by default).
 The checkbox above the image tabs turns the circles on and off.
 
@@ -617,6 +626,20 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
   <img src="docs/images/gui_playback.png" alt="Playback of the ESO footage with the circles of fixed declination and the star heads of the current frame" width="100%">
   <br><sub>Playback: frame 116 of the ESO 4K footage, the circles of fixed declination (amber) and the star heads found in this frame (cyan rings).</sub>
 </p>
+
+### Every tab
+
+ESO La Silla 4K footage, rendered offscreen at twice the pixel density.
+
+<table>
+<tr><td width="50%"><img src="docs/images/gui_results.png" alt="Results tab"><br><sub><b>Results.</b> The numbers from top to bottom, with the verdict.</sub></td><td width="50%"><img src="docs/images/gui_input_circles.png" alt="Input + circles tab"><br><sub><b>Input + circles.</b> One frame with the circles of fixed declination.</sub></td></tr>
+<tr><td width="50%"><img src="docs/images/gui_stack.png" alt="Star trails, stacked here tab"><br><sub><b>Star trails, stacked here.</b> The trail stack built from the frames.</sub></td><td width="50%"><img src="docs/images/gui_360_frame.png" alt="360 frame tab"><br><sub><b>360 frame.</b> The same pixels by azimuth and altitude.</sub></td></tr>
+<tr><td width="50%"><img src="docs/images/gui_declination_layout.png" alt="Declination layout tab"><br><sub><b>Declination layout.</b> The same pixels by angle around the pole and distance from it.</sub></td><td width="50%"><img src="docs/images/gui_sky_sphere.png" alt="Sky sphere, inside tab"><br><sub><b>Sky sphere, inside.</b> The footage on a sphere about the observer.</sub></td></tr>
+<tr><td width="50%"><img src="docs/images/gui_sky_sphere_outside.png" alt="Sky sphere, outside tab"><br><sub><b>Sky sphere, outside.</b> The same sphere from outside, with the axis.</sub></td><td width="50%"><img src="docs/images/gui_residuals.png" alt="Residuals tab"><br><sub><b>Residuals.</b> How far each predicted star position lands from where it was seen.</sub></td></tr>
+<tr><td width="50%"><img src="docs/images/gui_lens_models.png" alt="Lens models tab"><br><sub><b>Lens models.</b> Each lens rule fitted to the same pairs, and its miss in rings.</sub></td><td width="50%"><img src="docs/images/gui_rotation_test.png" alt="Rotation test tab"><br><sub><b>Rotation test.</b> One rotation predicting stars 5, 30 and 90 frames later, with the controls.</sub></td></tr>
+<tr><td width="50%"><img src="docs/images/gui_slope_histograms.png" alt="Slope histograms tab"><br><sub><b>Slope histograms.</b> The tilt of the real trails next to the fixed and the drifting sky.</sub></td><td width="50%"><img src="docs/images/gui_software_mount.png" alt="Software mount tab"><br><sub><b>Software mount.</b> The frames as filmed next to the frames turned back about the pole.</sub></td></tr>
+<tr><td width="50%"><img src="docs/images/gui_playback_trails.png" alt="Playback with trails tab"><br><sub><b>Playback with trails.</b> Each star drawing its trail in the declination layout.</sub></td></tr>
+</table>
 
 ## The command line
 
@@ -880,7 +903,7 @@ The pixel figures of the fit and the rotation test are on the 2048 px detection 
 cargo test --release
 ```
 
-The tests cover the Rodrigues rotation, the camera round trips, a synthetic fisheye video fitted back to its lens and axis,
+The tests (59) cover the Rodrigues rotation, the camera round trips, a synthetic fisheye video fitted back to its lens and axis,
 a synthetic 360 video fitted back to its pole and latitude, a synthetic fisheye video on the zenith that gives back its latitude (35° S),
 a synthetic photo fitted back to its pole,
 synthetic equator footage and photos (latitude 0, 5° N and 5° S, and a camera tilt of 2° toward the north pole) fitted back to both ends of the axis,
@@ -889,7 +912,11 @@ fitted back to their zenith, tilt and latitude from the horizon, and a fisheye w
 the slope of a fixed sky (about 0) and of a drifting sky (about 0.25), the control skies of a northern sky on a wide frame
 (one rotation fits at every gap), and the NumPy random generator.
 The star check is tested on synthetic footage of catalogue stars: both poles, mirrored and not, several lens rules, with and without trails;
-each gives back the right pole and mirror and a lens miss under 1 px.
+each gives back the right pole and mirror and a lens miss under 1 px; the mirror check alone decides the same four cases.
+Further tests: the control skies and their per-comparison gates (a 60° rectilinear field), smooth-motion pairing, the frame gap for slow stars,
+the per-track small circle and its pole, a camera that tips mid-clip, sparse cadence, the per-track release rule, the three panorama rules,
+a wide photo without lens data, the four-term polynomial, the planets (the Sun at J2000), the horizon-frame attitude and sidereal time,
+the `.npy` header, `--lens-from`, the batch summary, the mirror-check margin, explicit kinds and the pole of one photo.
 
 Screenshots of the window, rendered offscreen:
 

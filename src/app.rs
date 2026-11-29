@@ -838,7 +838,16 @@ mod tests {
         }
         assert!(h.state().result.is_some(), "{}", h.state().log);
         h.state_mut().results_scroll = std::env::var("STAR_TRAILS_RESULTS_SCROLL").ok().and_then(|v| v.parse().ok()).or(Some(560.0));
-        for (tab, name) in [(Tab::Input, "gui_input_circles.png"), (Tab::Cel, "gui_declination_layout.png"), (Tab::Slopes, "gui_slope_histograms.png"), (Tab::Lens, "gui_lens_models.png"), (Tab::Results, "gui_results.png")] {
+        for (tab, name) in [
+            (Tab::Input, "gui_input_circles.png"),
+            (Tab::Pano, "gui_360_frame.png"),
+            (Tab::Cel, "gui_declination_layout.png"),
+            (Tab::Resid, "gui_residuals.png"),
+            (Tab::Gaps, "gui_rotation_test.png"),
+            (Tab::Slopes, "gui_slope_histograms.png"),
+            (Tab::Lens, "gui_lens_models.png"),
+            (Tab::Results, "gui_results.png"),
+        ] {
             h.state_mut().tab = tab;
             h.step();
             h.step();
@@ -850,6 +859,22 @@ mod tests {
             h.step();
             h.step();
             h.render().unwrap().save(dir.join("gui_stack.png")).unwrap();
+        }
+        // software mount: turned back here, the result shown in its tab
+        if std::env::var("STAR_TRAILS_SHOT_MOUNT").is_ok() {
+            let a = h.state().result.clone().unwrap();
+            if let Ok(sm) = star_trails::mount::software_mount(&a, &|_, _| {}) {
+                let ctx = h.ctx.clone();
+                let s = h.state_mut();
+                s.mount = Some(crate::mount_ui::MountView::new(crate::mount_ui::Source::Soft(Arc::new(sm)), &ctx));
+                s.tab = Tab::Mount;
+                // the frames load on a worker thread
+                for _ in 0..150 {
+                    h.step();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                h.render().unwrap().save(dir.join("gui_software_mount.png")).unwrap();
+            }
         }
         for (outside, name) in [(false, "gui_sky_sphere.png"), (true, "gui_sky_sphere_outside.png")] {
             {
