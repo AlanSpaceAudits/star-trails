@@ -482,6 +482,19 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         if let (Some(h), Some(fr)) = (lc.center_held, lc.center_free) {
             lr.push(("Centre held on the circle / fitted".into(), vec![d(lat_text(h, e.sign_known, 3)), t(" / "), d(lat_text(fr, e.sign_known, 3))]));
         }
+        if let Some(tp) = &lc.track_poles {
+            lr.push((
+                "Per-track pole".into(),
+                vec![
+                    d(format!("{} tracks", tp.tracks)),
+                    t(format!(" of at least {}° of turn, one small circle each: median pole ", num(tp.min_turn_deg, 1))),
+                    d(format!("{}° from the lens axis", num(tp.angle_deg, 2))),
+                    t(", "),
+                    d(format!("{}° from the pole of the rotation fit", num(tp.offset_deg, 2))),
+                    t(format!("; scatter (median deviation) {}°, {} % of the tracks more than 3 times that off; pole angle against the track's distance from the lens axis {}°/° (near 0 when the lens rule fits)", num(tp.mad_deg, 2), num(tp.outlier_share * 100.0, 0), num(tp.slope, 3))),
+                ],
+            ));
+        }
         if !lc.trims.is_empty() {
             lr.push(("Refit trim".into(), vec![d(lc.trims.iter().map(|t| format!("{} {}", t.0, lat_text(t.1, e.sign_known, 2))).collect::<Vec<_>>().join(", ")), t(" (default: a limit per ring)")]));
         }

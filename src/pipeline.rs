@@ -253,6 +253,8 @@ pub struct LatChecks {
     pub trims: Vec<(String, f64)>,
     /// Lowest and highest latitude over the lens rules within 10 %, the centre held and fitted, and the trim choices.
     pub method_range: Option<(f64, f64)>,
+    /// Pole from one small circle per track (tracks of at least 7.5 deg of turn), median of the centres.
+    pub track_poles: Option<crate::tracks::TrackPoles>,
     /// Stated uncertainty: the bootstrap sd and half the method range, added in quadrature.
     pub total_sd: Option<f64>,
     /// How far the heads reach from the lens axis around it: (cosine amplitude deg, image angle of the far side deg,
@@ -694,7 +696,12 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                 }
             }
             track::TRIM_MODE.store(main_mode, std::sync::atomic::Ordering::Relaxed);
+            // a second pole from tracks of at least half an hour, one small circle each (Kapali et al., 2025, Sec. 4.2.1)
+            let fb = &fits[best].fit;
+            let vis = if fb.s[2] >= 0.0 { fb.s } else { crate::camera::scale(fb.s, -1.0) };
+            lat_checks.track_poles = crate::tracks::poles(&sc.heads, &d, &fb.cam, fb.a, vis);
             let mut all: Vec<f64> = lr.clone();
+            all.extend(lat_checks.track_poles.as_ref().map(|tp| crate::sky::lat_from_axis(tp.pole)));
             all.push(lat_of(&fits[best].fit));
             all.extend(lat_checks.center_held);
             all.extend(lat_checks.center_free);
@@ -846,6 +853,10 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         lat_checks.rule_range = lat_checks.rule_range.map(|(a, b)| if sign < 0.0 { (-b, -a) } else { (a, b) });
         lat_checks.center_held = lat_checks.center_held.map(|v| v * sign);
         lat_checks.center_free = lat_checks.center_free.map(|v| v * sign);
+        for t in lat_checks.trims.iter_mut() {
+            t.1 *= sign;
+        }
+        lat_checks.method_range = lat_checks.method_range.map(|(a, b)| if sign < 0.0 { (-b, -a) } else { (a, b) });
         let mut all: Vec<f64> = vec![e.deg];
         all.extend(lat_checks.rules.iter().map(|r| r.1));
         let spread_rules = lat_checks.rule_range.map_or(0.0, |(a, b)| b - a);
