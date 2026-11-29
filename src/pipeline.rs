@@ -924,14 +924,9 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     if st.real.n == 0 || !st.real.median.is_finite() {
         no_verdict.push("the slope of the real trails could not be measured".to_string());
     }
-    if st.fixed.n < 1000 || st.fixed.median > 0.02 {
-        no_verdict.push(format!("the fixed-sky control is not usable (slope {:.4}, {} pixels)", st.fixed.median, sep(st.fixed.n)));
-    }
-    if let Some(g) = &gaps {
-        let fixed_ok = g.fixed.first().is_some_and(|r| r.as_ref().is_some_and(|r| r.matched >= 0.5)) && g.fixed.iter().flatten().all(|r| r.median_px < 0.05 * d_side_scale(&detect));
-        if !fixed_ok {
-            no_verdict.push("the fixed-sky control of the rotation test is not near zero or keeps too few stars".to_string());
-        }
+    let bad_controls = control_check(&st, gaps.as_ref(), d_side_scale(&detect));
+    if !bad_controls.is_empty() {
+        no_verdict.push(format!("the control skies did not behave as designed ({})", bad_controls.join("; ")));
     }
     let (resid_hist, resid_unit) = match (&track, &photo) {
         (Some(t), _) => (histogram(&t.resid, 40, 0.0, 40.0), "px"),
@@ -1274,4 +1269,35 @@ pub fn parse_range(t: &str) -> Result<Option<(usize, usize)>, String> {
 /// Detection-grid size over 1024 px (pixel limits scale with it).
 fn d_side_scale(d: &Option<Detect>) -> f64 {
     d.map_or(1.0, |d| (d.side / 1024.0).max(1.0))
+}
+
+/// What is wrong with the control skies, if anything. By design the fixed sky gives a slope near 0 and a rotation miss
+/// near 0 at every gap; the drifting sky gives a slope near 0.25 and a miss that clearly grows by the longest gap.
+/// `scale`: detection grid over 1024 px (pixel limits grow with it).
+pub fn control_check(st: &SlopeTest, gaps: Option<&GapTest>, scale: f64) -> Vec<String> {
+    let mut why = vec![];
+    if st.fixed.n < 1000 || !(st.fixed.median <= 0.02) {
+        why.push(format!("fixed-sky slope {:.4} from {} pixels, expected near 0", st.fixed.median, sep(st.fixed.n)));
+    }
+    let want = st.drift_rate;
+    if st.drift.n < 1000 || !(st.drift.median >= 0.6 * want && st.drift.median <= 1.6 * want) {
+        why.push(format!("drifting-sky slope {:.4} from {} pixels, expected near {want}", st.drift.median, sep(st.drift.n)));
+    }
+    if let Some(g) = gaps {
+        let fixed_ok = g.fixed.first().is_some_and(|r| r.as_ref().is_some_and(|r| r.matched >= 0.5)) && g.fixed.iter().all(|r| r.as_ref().is_some_and(|r| r.median_px < 0.05 * scale));
+        if !fixed_ok {
+            why.push("the fixed sky's rotation test is not near 0 or keeps too few stars".to_string());
+        }
+        match g.drift.last().and_then(|r| r.as_ref()) {
+            Some(r) if r.median_px >= 2.0 * scale && r.matched >= 0.2 => {}
+            Some(r) => why.push(format!(
+                "the drifting sky misses by {:.2} px at {} frames with {:.0} % found, expected a clear miss",
+                r.median_px,
+                g.gaps.last().copied().unwrap_or(0),
+                r.matched * 100.0
+            )),
+            None => why.push("the drifting sky's rotation test has too few pairs".to_string()),
+        }
+    }
+    why
 }

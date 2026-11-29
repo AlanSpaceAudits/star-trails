@@ -546,6 +546,12 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
 
     // 6. slope
     let s = &a.slope;
+    let control_flag: Vec<Block> = a
+        .no_verdict
+        .iter()
+        .filter(|w| w.starts_with("the control skies"))
+        .map(|w| Block::Sentence(vec![d(format!("Warning: {w}. The comparison with the controls is not used."))]))
+        .collect();
     out.push(Section {
         title: "Trail slope".into(),
         what: "Laid out by declination, a star that keeps its distance from the pole draws a level line. The slope is the tilt of the trails, in degrees of declination per degree turned (°/°).".into(),
@@ -563,6 +569,9 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             ("Controls".into(), vec![t(format!("{} stars, seed {}; {}", s.stars, s.seed, a.sim_note))]),
         ])],
     });
+    if let Some(sec) = out.iter_mut().find(|x| x.title == "Trail slope") {
+        sec.blocks.extend(control_flag);
+    }
     // optional checks, each in its own section, after the footage result
     if let Some(m) = &a.metadata {
         let mut rows: Vec<(String, Spans)> = m.fields.iter().map(|f| (f.name.clone(), vec![g(f.value.clone()), t(format!("  ({})", f.source))])).collect();

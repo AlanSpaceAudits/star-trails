@@ -137,3 +137,43 @@ fn fits_frame_with_site() {
     assert_eq!(m.pixel_um, Some(2.4));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn control_skies_must_behave() {
+    use star_trails::pipeline::{control_check, GapTest};
+    use star_trails::slope::{SlopeStats, SlopeTest};
+    use star_trails::track::GapResult;
+    let stats = |m: f64| SlopeStats::of(&vec![m; 5000]);
+    let st = |fixed: f64, drift: f64| SlopeTest {
+        real: stats(0.01),
+        fixed: stats(fixed),
+        drift: stats(drift),
+        drift_rate: 0.25,
+        layout_w: 1600,
+        layout_h: 800,
+        deg_per_px_x: 0.225,
+        deg_per_px_y: 0.1875,
+        sigma_pre: 1.0,
+        sigma_tensor: 5.0,
+        om_rad_per_frame: 0.002,
+        frames: 300,
+        stars: 400,
+        seed: 7,
+    };
+    let gr = |gap: usize, miss: f64, found: f64| Some(GapResult { gap, pairs: 5000, matched: found, median_px: miss, p75_px: miss });
+    let gaps = |drift90: f64, found: f64| GapTest {
+        gaps: vec![5, 30, 90],
+        radius_px: 40.0,
+        real: vec![gr(5, 0.3, 0.9), gr(30, 0.5, 0.9), gr(90, 1.5, 0.8)],
+        fixed: vec![gr(5, 0.001, 1.0), gr(30, 0.004, 0.98), gr(90, 0.006, 0.93)],
+        drift: vec![gr(5, 1.5, 1.0), gr(30, 9.0, 0.99), gr(90, drift90, found)],
+    };
+    // as designed
+    assert!(control_check(&st(0.0003, 0.246), Some(&gaps(23.0, 0.6)), 2.0).is_empty());
+    // the ASK070 1108 case: the drifting sky did not drift
+    let why = control_check(&st(0.0003, 0.6907), Some(&gaps(0.0, 1.0)), 1.27);
+    assert_eq!(why.len(), 2, "{why:?}");
+    assert!(why[0].contains("drifting-sky slope 0.6907") && why[1].contains("drifting sky misses by 0.00 px"));
+    // a fixed sky that moves
+    assert!(!control_check(&st(0.05, 0.25), Some(&gaps(23.0, 0.6)), 2.0).is_empty());
+}
