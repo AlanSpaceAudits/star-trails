@@ -275,7 +275,18 @@ impl Turned {
     }
 }
 
-/// An mp4 written by ffmpeg from raw RGB frames on its stdin.
+/// Largest size of the videos the app writes (`--video-size`); analysis keeps the full input resolution.
+pub static VIDEO_W: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1920);
+pub static VIDEO_H: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1080);
+
+/// ffmpeg filter that scales a frame down (never up) to fit the video size, keeping the aspect ratio.
+pub fn fit_filter() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (w, h) = (VIDEO_W.load(Relaxed), VIDEO_H.load(Relaxed));
+    format!("scale='min({w},iw)':'min({h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2")
+}
+
+/// An mp4 written by ffmpeg from raw RGB frames on its stdin, scaled down to fit the video size.
 pub struct Mp4 {
     child: std::process::Child,
     path: PathBuf,
@@ -285,7 +296,7 @@ impl Mp4 {
     pub fn new(path: &Path, w: usize, h: usize, fps: f64) -> Result<Mp4, String> {
         let child = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", &format!("{fps}"), "-i", "-"])
-            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart"])
+            .args(["-vf", &fit_filter(), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart"])
             .arg(path)
             .stdin(Stdio::piped())
             .spawn()

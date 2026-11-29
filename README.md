@@ -522,7 +522,7 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
 star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--pole north|south] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                           [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS]
-                          [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
+                          [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored]
                           [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                            [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 ```
@@ -536,6 +536,7 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--pole north
 | `--step` | Frame gap of the head pairs. Default: the largest gap up to 5 with gap x (median star motion per frame) under half the pair distance. |
 | `--lens` | Lens rule: `equidistant`, `equisolid`, `stereographic`, `orthographic`, `rectilinear`, `polynomial` or `brown`. Default `auto` (see Camera models). |
 | `--mirrored` | The footage is mirrored left to right (some all-sky cameras save the sky as seen from below). Every frame is flipped first. |
+| `--video-size` | Largest size of the videos the app writes (playback with `--video`, mount views, side by sides). Default `1920x1080`: frames are scaled down only, with the aspect ratio kept; a side by side fits 1920 px wide. The analysis always uses the full input resolution. Works with every command. |
 | `--pole` | One photo: `north` or `south`, the celestial pole in view. A photo has no sense of rotation, so without it the pole is not named; `--lat` never names it. |
 | `--footage-only`, `--with-checks` | Footage only, no outside sources (the default), or allow checks against outside sources. The footage-only results are the same either way. |
 | `--identify` | With `--with-checks`: check against catalog stars (see Check against catalog stars). |

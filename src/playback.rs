@@ -172,7 +172,7 @@ pub fn write_videos(a: &Analysis, dir: &Path, fps: f64, progress: &(dyn Fn(&str,
         let file = dir.join(format!("{}_{name}_play.mp4", a.stem));
         let mut child = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{dw}x{dh}"), "-r", &format!("{fps}"), "-i", "-"])
-            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart"])
+            .args(["-vf", &crate::mount::fit_filter(), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-movflags", "+faststart"])
             .arg(&file)
             .stdin(Stdio::piped())
             .spawn()

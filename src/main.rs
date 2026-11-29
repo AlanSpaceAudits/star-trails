@@ -37,6 +37,8 @@ Usage:
   --height: camera height above a sea or flat-plain horizon in metres (horizon dip 1.76 arcmin x sqrt(h)).
   --details: also print the technical extras of each section.
   --mirrored: the footage is mirrored left to right; flip every frame first.
+  --video-size WxH: largest size of the videos written (playback, mount views, side by sides); default 1920x1080,
+     scaled down only, aspect kept. The analysis always uses the full input resolution.
   --pole north|south: one photo: which celestial pole is in view (a photo has no sense of rotation; --lat never names it).
   --footage-only (default): nothing but the pixels is used. --with-checks: also read what the files say (EXIF, video
   tags, FITS headers, file-name times, --ocr for the caption) and check the lens against a database; these are shown
@@ -207,7 +209,26 @@ fn cli(a: &[String]) -> Result<(), String> {
 }
 
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let mut a: Vec<String> = std::env::args().skip(1).collect();
+    // --video-size WxH applies to every command that writes a video
+    if let Some(i) = a.iter().position(|x| x == "--video-size" || x.starts_with("--video-size=")) {
+        let v = match a[i].split_once('=') {
+            Some((_, v)) => v.to_string(),
+            None if i + 1 < a.len() => a.remove(i + 1),
+            None => String::new(),
+        };
+        a.remove(i);
+        match parse_pair(&v.to_ascii_lowercase(), 'x', "--video-size") {
+            Ok((w, h)) if w >= 16.0 && h >= 16.0 => {
+                star_trails::mount::VIDEO_W.store(w as usize, std::sync::atomic::Ordering::Relaxed);
+                star_trails::mount::VIDEO_H.store(h as usize, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {
+                eprintln!("--video-size: WxH, at least 16x16 (for example 1920x1080)");
+                std::process::exit(2);
+            }
+        }
+    }
     if a.is_empty() {
         if let Err(e) = app::run(None) {
             eprintln!("window: {e}");
