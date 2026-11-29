@@ -108,7 +108,8 @@ Eight steps. Each step uses only the footage.
 3. **Build the trails when the footage does not.** Some cameras save each exposure on its own, so a frame shows dots, not trails.
    The program then builds its own trail image: the per-pixel maximum of every used frame after its local background is taken off.
    It checks this by itself: if the last frame already holds the trails, that frame is used.
-4. **Fit one rotation for every star.** Each head is matched to the nearest head 5 frames later. One rotation about one fixed axis
+4. **Fit one rotation for every star.** Each head is matched to the nearest head 5 frames later, when the match is mutual and the same motion
+   lands on a head again 5 frames after that. One rotation about one fixed axis
    (the Rodrigues formula) is fitted to all pairs at once, together with the lens centre and scale, once for each lens rule.
    The rule with the lowest miss wins. The visible end of the axis is the celestial pole.
 5. **Lay the same pixels out again.** For each output pixel, the program finds its direction on the sky and reads the footage pixel that saw it:
@@ -414,7 +415,7 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
 ## The command line
 
 ```
-star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--lat DEG] [--out DIR] [--size WxH] [--step N]
+star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--pole north|south] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                           [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS]
                           [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
@@ -424,13 +425,14 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--lat DEG] [
 
 | Option | Meaning |
 |---|---|
-| `--kind` | Blank: one image is a photo; frames twice as wide as high are equirect; other frames are fisheye. `panorama`: a stitched horizontal panorama (see Panoramas). |
+| `--kind` | Blank: one image is a photo; frames twice as wide as high are equirect; other frames are fisheye. `panorama`: a stitched horizontal panorama (see Panoramas). A kind that is given always wins over the frame shape. |
 | `--lat` | Latitude of the camera in degrees, south negative. Blank: measured from the stars. Given: sets the zenith (fisheye) and is shown next to the latitude from the stars. |
 | `--out` | Output folder. Default: `star_trails_out` next to the input. |
 | `--size` | Size of the 360 frame and the declination layout. Default `3200x1600`. |
 | `--step` | Frame gap of the head pairs. Default: the largest gap up to 5 with gap x (median star motion per frame) under half the pair distance. |
 | `--lens` | Lens rule: `equidistant`, `equisolid`, `stereographic`, `orthographic`, `rectilinear`, `polynomial` or `brown`. Default `auto` (see Camera models). |
 | `--mirrored` | The footage is mirrored left to right (some all-sky cameras save the sky as seen from below). Every frame is flipped first. |
+| `--pole` | One photo: `north` or `south`, the celestial pole in view. A photo has no sense of rotation, so without it the pole is not named; `--lat` never names it. |
 | `--footage-only`, `--with-checks` | Footage only, no outside sources (the default), or allow checks against outside sources. The footage-only results are the same either way. |
 | `--identify` | With `--with-checks`: check against catalog stars (see Check against catalog stars). |
 | `--dec-top` | Declination at the top of the layouts. Default: the top of the covered sky, rounded up to 10 deg. |
@@ -512,6 +514,10 @@ v     = (sin theta cos phi, sin theta sin phi, cos theta)
    Trails: the stack is the per-pixel maximum over the used frames of (frame minus its mean over a box of 13 px on a 1024 px grid), clipped at 0.
    When the footage does not build up its own trails, the stack is used for the 360 frame, the declination layout and the slope test.
 2. Pairs. Heads of difference k matched to the nearest head of difference k + 5, for k = 0, 3, 6, ...
+   A pair is kept only when the match is mutual (the head at k is also the nearest to the head at k + 5) and a star moves smoothly:
+   a head of difference k + 10 lies within 1 px + 0.3 × (the step) of the head at k + 5 plus the same step again.
+   A random neighbour seldom passes. On the VERITAS clip this halves the median miss (0.72 to 0.35 px), the refit drops 4 % of the pairs
+   instead of 32 %, and the fitted lens centre lands 2 px from the centre found from catalog stars (22 px before).
 3. Fit. One rotation about one fixed axis explains every pair:
 
 ```
@@ -532,7 +538,7 @@ v' = v cos a + (s x v) sin a + s (s . v)(1 - cos a)
    pairs, and +0.05° to +0.64° with the limit per ring (`examples/latitude_bias.rs`).
    A fisheye fit is kept only with its centre within one span of the pairs' extent and its scale between 0.02 and 20 spans;
    the scale enters as |k|. A lens rule without such a fit is left out of the comparison.
-4. Lens model. The equidistant fit runs from the grid of starts. The other three models start from it, with the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2 and -0.2 rad.
+4. Lens model. The equidistant fit runs from the grid of starts. The other models start from it: once with the equidistant solution itself (scale matched at 60°, extra parameters 0), and with the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2 and -0.2 rad.
    With `--lens auto` the model with the lowest median miss is used for every later step: the reprojections, the circles, the slope test, the control skies and the zenith.
    The report lists the median miss of each model and the miss in 16 rings from the centre (1/16 of the image-circle radius each). A model that fits the lens keeps the miss flat out to the edge.
 5. Rotation test. The fitted rotation predicts where each head is after 5, 30 and 90 frames (scaled down for clips shorter than 231 frames).
