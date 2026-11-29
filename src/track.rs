@@ -920,12 +920,18 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle
                 v.extend(vec![0.0; l.extra()]);
                 v.extend([eqd.u, eqd.w, eqd.a]);
                 starts.push(v);
-                for k0 in ks {
-                    for du in [0.0, 0.2, -0.2] {
-                        let mut v = vec![c0.cx, c0.cy, k0];
-                        v.extend(l.params());
-                        v.extend([eqd.u + du, eqd.w, eqd.a]);
-                        starts.push(v);
+                // a normal lens with no image circle also starts at the frame centre: a field facing the equator has near
+                // straight trails, and the equidistant centre can drift far off the frame
+                let normal = circle.is_none() && matches!(l, Lens::Rectilinear | Lens::Brown { .. });
+                let centres: &[(f64, f64)] = if normal { &[(c0.cx, c0.cy), (w as f64 / 2.0, h as f64 / 2.0)] } else { &[(c0.cx, c0.cy)] };
+                for &(cx, cy) in centres {
+                    for &k0 in &ks {
+                        for du in [0.0, 0.2, -0.2] {
+                            let mut v = vec![cx, cy, k0];
+                            v.extend(l.params());
+                            v.extend([eqd.u + du, eqd.w, eqd.a]);
+                            starts.push(v);
+                        }
                     }
                 }
                 fit_held(p, Model::Fisheye(l), Hold { turn: hold.turn.map(|_| eqd.a), ..hold }, &starts)?
@@ -949,9 +955,16 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle
     if out.is_empty() {
         return Err("no lens rule gave a fit".into());
     }
+    // with no image circle, a lens centre more than half the frame outside the frame is not picked while another rule
+    // keeps it nearer
+    let near = |f: &LensFit| {
+        let Cam::Fisheye(c) = f.fit.cam else { return true };
+        circle.is_some() || (c.cx >= -0.5 * w as f64 && c.cx <= 1.5 * w as f64 && c.cy >= -0.5 * h as f64 && c.cy <= 1.5 * h as f64)
+    };
+    let pool: Vec<usize> = if out.iter().any(near) { (0..out.len()).filter(|&i| near(&out[i])).collect() } else { (0..out.len()).collect() };
     let best = match only {
         Some(l) => out.iter().position(|f| f.model.same_rule(l)).ok_or("the chosen lens rule gave no fit")?,
-        None => (0..out.len()).min_by(|&a, &b| out[a].score().total_cmp(&out[b].score())).unwrap(),
+        None => pool.into_iter().min_by(|&a, &b| out[a].score().total_cmp(&out[b].score())).unwrap(),
     };
     Ok((out, best))
 }

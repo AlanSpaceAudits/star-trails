@@ -480,7 +480,11 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
     let mut rows = vec![
         (
             "Pole in view".into(),
-            vec![d(which), t(if a.track.is_some() { " (from the sense of rotation)" } else if a.sky.south.is_some() { " (as stated with --pole)" } else { ": north or south not known from one photo" })],
+            if a.no_verdict.is_empty() {
+                vec![d(which), t(if a.track.is_some() { " (from the sense of rotation)" } else if a.sky.south.is_some() { " (as stated with --pole)" } else { ": north or south not known from one photo" })]
+            } else {
+                vec![d("not established"), t(" (no verdict: the fitted axis is not taken as a pole)")]
+            },
         ),
         ("Pole pixel".into(), vec![d(format!("({}, {}) px", num(a.pole_px.0, 1), num(a.pole_px.1, 1)))]),
     ];

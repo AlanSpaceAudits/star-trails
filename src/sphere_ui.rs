@@ -134,7 +134,7 @@ impl SphereTab {
                 p.add(egui::Shape::line(pts.into_iter().map(at).collect(), egui::Stroke::new(wd, c)));
             }
             // the two ends of the axis
-            for (v, name) in [(a.sky.pole, end_name(a.sky.south, true)), (star_trails::camera::scale(a.sky.pole, -1.0), end_name(a.sky.south, false))] {
+            for (v, name) in [(a.sky.pole, end_name(a.sky.south.filter(|_| a.no_verdict.is_empty()), true)), (star_trails::camera::scale(a.sky.pole, -1.0), end_name(a.sky.south.filter(|_| a.no_verdict.is_empty()), false))] {
                 if let Some((x, y, front)) = sphere::project(&a.sky, &self.look, w, h, v) {
                     if front {
                         let q = at((x, y));
