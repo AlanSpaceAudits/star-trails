@@ -378,6 +378,7 @@ impl App {
                     ui.selectable_value(&mut self.kind, Some(Kind::Fisheye), "fisheye (fulldome)");
                     ui.selectable_value(&mut self.kind, Some(Kind::Equirect), "equirect (360)");
                     ui.selectable_value(&mut self.kind, Some(Kind::Photo), "photo (one stacked image)");
+                    ui.selectable_value(&mut self.kind, Some(Kind::Panorama), "panorama (stitched)");
                 })
                 .response
                 .labelled_by(r.id);

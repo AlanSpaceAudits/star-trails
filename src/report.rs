@@ -70,7 +70,7 @@ pub fn html(a: &Analysis, imgs: &[String]) -> String {
     let credit = if a.credit.trim().is_empty() { "No credit given.".to_string() } else { esc(&a.credit) };
     let step = a.detect.map_or(5, |d| d.step);
     let input_steps = match a.kind {
-        Kind::Photo => format!(
+        Kind::Photo | Kind::Panorama => format!(
             r#"<h2>1. The pole from one photo</h2>
 <p>A single photo has no motion to track. The direction of each streak is measured instead.
 The structure tensor gives the direction at every pixel. Points with a clear streak are kept: coherence above 0.6 and a trace above its 60th percentile.
@@ -124,6 +124,7 @@ loss: soft-L1, f_scale 2 px; starts u = 30, 50, 70 deg, w every 45 deg, a = +/-0
             a.fov_deg().unwrap_or(0.0)
         ),
         Cam::Equirect(_) => "360 frame: no lens values.".to_string(),
+        Cam::Panorama(p) => format!("Panorama: {} ({}), horizon row {:.1} px, scale {:.1} px per radian, {:.0} deg across.", p.rule.name(), p.rule.formula(), p.y0, p.f, p.span_deg(a.w)),
     };
     format!(
         r#"<!doctype html>

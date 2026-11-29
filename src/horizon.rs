@@ -112,6 +112,7 @@ fn proj(cam: &Cam, v: V3) -> (f64, f64) {
             (p.0, p.1)
         }
         Cam::Equirect(e) => e.pix(v),
+        Cam::Panorama(p) => p.pix(v),
     }
 }
 
@@ -424,7 +425,7 @@ pub fn measure(gray: &[u8], w: usize, h: usize, fit: &Fit, valid: &(dyn Fn(f64, 
     // provisional zenith: the lens axis for a wide field or a 360 frame, else the image-up direction
     let wide = match cam {
         Cam::Fisheye(f) => f.theta_at(w.min(h) as f64 / 2.0) > 60f64.to_radians(),
-        Cam::Equirect(_) => true,
+        Cam::Equirect(_) | Cam::Panorama(_) => true,
     };
     let z0 = if wide { [0.0, 0.0, 1.0] } else { [0.0, -1.0, 0.0] };
     let mut housing = 0;

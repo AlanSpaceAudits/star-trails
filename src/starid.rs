@@ -462,6 +462,7 @@ fn cam_pix(cam: &Cam, v: V3) -> Option<(f64, f64)> {
             (th < PI * 0.999).then_some((x, y))
         }
         Cam::Equirect(e) => Some(e.pix(v)),
+        Cam::Panorama(p) => Some(p.pix(v)),
     }
 }
 
@@ -478,6 +479,7 @@ impl Proj {
         match c {
             Cam::Fisheye(f) => Proj::Radial(*f),
             Cam::Equirect(e) => Proj::Equi(*e),
+            Cam::Panorama(_) => unreachable!("the star check runs on video, and panoramas are photos"),
         }
     }
     fn pix(&self, v: V3) -> Option<(f64, f64)> {

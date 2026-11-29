@@ -282,6 +282,41 @@ For one photo the lens field must be measured (an image circle) or given (`--fov
 In a stacked photo the bright trails can hide the step at the edge of the image circle; the circle is then found from the outer edge of the lit disk.
 The JSON output holds both ends and the split fit under `two_pole`.
 
+## Panoramas
+
+`--kind panorama` reads a stitched horizontal star-trail panorama (one image; on a folder or a video the last frame).
+The column gives the azimuth: azimuth = (x − x0) / f, with x0 the middle column.
+The row gives the altitude through a vertical rule, with u = (horizon row − y) / f:
+
+| Vertical rule | Altitude |
+|---|---|
+| equirectangular | altitude = u |
+| cylindrical | altitude = atan u |
+| Mercator | altitude = 2 atan(exp u) − 90° |
+
+For each rule the scale f, the horizon row and the pole are fitted to the streak directions (structure tensor, as for one photo).
+The rule with the lowest median miss is used; the results list all three.
+The image need not span 360°. `--mask X,Y,W,H` leaves out a stitching seam, a watermark or a border.
+
+The rows are taken as level. The streaks fix the axis in the image, but not a tilt about it:
+a tilt about the line between the poles raises one pole and lowers the other by the same angle, the same as a change of latitude.
+The horizon check measures that tilt when enough clear horizon is in view, and then gives the zenith.
+
+The results give both ends of the axis with their altitudes and columns, the same two ends fitted from each half of the sky
+with their azimuth separation (180° when both halves agree on one axis), and the columns where the celestial equator crosses the horizon.
+
+Sample: Lake Turkana, Kenya, 2° N (J. C. Casado, 2013; two fisheyes stitched, 1682 × 560 px, watermark masked):
+
+| | Result |
+|---|---|
+| Vertical rule | equirectangular (median miss 3.11°; Mercator 5.13°, cylindrical 9.06°) |
+| Horizon row, scale | 456.7 px, 377.6 px per radian (255° across) |
+| Ends of the axis | x 266 and 1,452 px, at +0.61° and −0.61° altitude |
+| Each half fitted alone | +0.10° and −1.58°, 179.77° apart in azimuth |
+| Latitude from the stars | 0.61° ± 0.08° (north or south not known) |
+| Celestial equator on the horizon | x 859 px |
+| Horizon | not enough clear horizon to measure the tilt (trees and lights) |
+
 ## The horizon
 
 The camera-up rule needs a camera that points straight up. The horizon gives the zenith whatever way the camera points.
@@ -379,7 +414,7 @@ Before playback starts, each tab shows a still: a dark frame used in the analysi
 ## The command line
 
 ```
-star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
+star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                           [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
                           [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS]
                           [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
@@ -389,7 +424,7 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 
 | Option | Meaning |
 |---|---|
-| `--kind` | Blank: one image is a photo; frames twice as wide as high are equirect; other frames are fisheye. |
+| `--kind` | Blank: one image is a photo; frames twice as wide as high are equirect; other frames are fisheye. `panorama`: a stitched horizontal panorama (see Panoramas). |
 | `--lat` | Latitude of the camera in degrees, south negative. Blank: measured from the stars. Given: sets the zenith (fisheye) and is shown next to the latitude from the stars. |
 | `--out` | Output folder. Default: `star_trails_out` next to the input. |
 | `--size` | Size of the 360 frame and the declination layout. Default `3200x1600`. |

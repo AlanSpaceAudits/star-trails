@@ -186,6 +186,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         Kind::Fisheye => "fisheye or fulldome video",
         Kind::Equirect => "360 equirectangular video",
         Kind::Photo => "one stacked trail photo",
+        Kind::Panorama => "a stitched star-trail panorama",
     };
     out.push(Section {
         title: "Footage".into(),
@@ -364,6 +365,59 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
                 details,
             });
         }
+        Cam::Panorama(p) => {
+            let mut blocks = vec![
+                Block::Rows(vec![
+                    ("Vertical rule".into(), vec![d(p.rule.name()), t(" (picked by the streaks from three rules)")]),
+                    ("Horizon row".into(), vec![d(format!("{} px", num(p.y0, 1)))]),
+                    ("Scale f".into(), vec![d(format!("{} px per radian", num(p.f, 1)))]),
+                    ("Azimuth across the frame".into(), vec![d(deg(p.span_deg(a.w), 1))]),
+                    ("Ends of the axis".into(), {
+                        let v = a.sky.pole;
+                        let alt = v[2].clamp(-1.0, 1.0).asin().to_degrees();
+                        let (x1, _) = p.pix(v);
+                        let (x2, _) = p.pix([-v[0], -v[1], -v[2]]);
+                        let mut r = vec![d(format!("{}° and {}° altitude, at x {} and {} px", num(alt, 2), num(-alt, 2), num(x1, 0), num(x2, 0)))];
+                        if let Some(sp) = a.two_pole.as_ref().and_then(|t| t.split.as_ref()) {
+                            r.push(t(format!("; fitted from each half of the sky: {} and {} altitude, {} apart in azimuth", deg(90.0 - sp.angle_deg[0], 2), deg(90.0 - sp.angle_deg[1], 2), deg(sp.az_sep_deg, 2))));
+                        }
+                        r
+                    }),
+                    ("Celestial equator on the horizon".into(), {
+                        // horizontal directions 90 deg from both ends
+                        let v = a.sky.pole;
+                        let h = (v[0] * v[0] + v[1] * v[1]).sqrt().max(1e-9);
+                        let xs: Vec<String> = [[-v[1] / h, v[0] / h, 0.0], [v[1] / h, -v[0] / h, 0.0]]
+                            .iter()
+                            .map(|e| p.pix(*e).0)
+                            .map(|x| if x >= 0.0 && x < a.w as f64 { format!("x {} px", num(x, 0)) } else { "outside the frame".into() })
+                            .collect();
+                        vec![d(xs.join(" and "))]
+                    }),
+                ]),
+                Block::Formula(vec![
+                    vec![v("azimuth"), t(" = ("), v("x"), t(" − "), v("x0"), t(") / "), v("f")],
+                    vec![v("u"), t(" = ("), v("horizon row"), t(" − "), v("y"), t(") / "), v("f"), t(",  "), t(p.rule.formula())],
+                ]),
+            ];
+            if !a.pano_rules.is_empty() {
+                blocks.push(Block::Table(
+                    vec!["vertical rule".into(), "altitude from u".into(), "median miss".into(), "horizon row".into(), "f".into()],
+                    a.pano_rules
+                        .iter()
+                        .map(|r| vec![t(r.0.name()), t(r.0.formula()), d(format!("{}°", num(r.1, 2))), d(format!("{} px", num(r.2, 1))), d(format!("{} px", num(r.3, 1)))])
+                        .collect(),
+                    a.pano_rules.iter().position(|r| r.0 == p.rule),
+                ));
+                blocks.push(Block::Sentence(vec![t("Median miss: the median angle between the measured streak directions and the directions the fitted pole predicts.")]));
+            }
+            out.push(Section {
+                title: "The panorama: an angle for every pixel".into(),
+                what: "A stitched panorama: the column is the azimuth, the row gives the altitude by a vertical rule that the streaks pick.".into(),
+                blocks,
+                details: vec![],
+            });
+        }
         Cam::Equirect(_) => out.push(Section {
             title: "The 360 frame: an angle for every pixel".into(),
             what: "A 360 frame needs no lens rule: the column is the azimuth and the row is the altitude.".into(),
@@ -388,7 +442,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         ),
         ("Pole pixel".into(), vec![d(format!("({}, {}) px", num(a.pole_px.0, 1), num(a.pole_px.1, 1)))]),
     ];
-    let equirect = matches!(a.cam, Cam::Equirect(_));
+    let equirect = a.cam.level();
     let mut blocks = vec![];
     let mut details = vec![];
     if let Some(e) = &a.lat_est {

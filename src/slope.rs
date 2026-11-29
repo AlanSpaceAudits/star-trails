@@ -163,7 +163,7 @@ pub fn tracks(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> Vec<Vec<
                     let dec = (d0[i] + d0[i].signum() * drift * h.abs().to_degrees()).clamp(-89.5, 89.5);
                     let ok = match cam {
                         Cam::Fisheye(f) => f.pix(sky.cel_v(h, dec.to_radians())).2 < sky.lim * 0.97,
-                        Cam::Equirect(_) => true,
+                        Cam::Equirect(_) | Cam::Panorama(_) => true,
                     };
                     (h, dec, ok)
                 })

@@ -51,6 +51,8 @@ pub struct Split {
     pub mean_deg: f64,
     /// Latitude from the visible end minus latitude from the far end. Its size is the distance of the sum of the angles from 180 deg.
     pub diff_deg: f64,
+    /// Azimuth between the two ends, each from its own half: 180 deg when both halves give the same axis.
+    pub az_sep_deg: f64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -74,7 +76,7 @@ fn side_name(cam: &Cam, p: (f64, f64), dir: V3) -> String {
             let s = if dx.abs() >= dy.abs() { if dx < 0.0 { "left" } else { "right" } } else if dy < 0.0 { "top" } else { "bottom" };
             format!("end on the {s}")
         }
-        Cam::Equirect(_) => format!("end at {}° altitude", num(dir[2].clamp(-1.0, 1.0).asin().to_degrees(), 1)),
+        Cam::Equirect(_) | Cam::Panorama(_) => format!("end at {}° altitude", num(dir[2].clamp(-1.0, 1.0).asin().to_degrees(), 1)),
     }
 }
 
@@ -90,11 +92,13 @@ pub fn ends(cam: &Cam, sky: &Sky, w: usize, h: usize, field_known: bool, lat_deg
                 (p.0, p.1)
             }
             Cam::Equirect(e) => e.pix(dir),
+            Cam::Panorama(p) => p.pix(dir),
         };
         let inside = pixel.0 >= 0.0 && pixel.1 >= 0.0 && pixel.0 < w as f64 && pixel.1 < h as f64;
         let (in_view, outside) = match cam {
             Cam::Fisheye(_) => (a <= lim && inside, a - lim),
             Cam::Equirect(_) => (true, 0.0),
+            Cam::Panorama(_) => (inside, if inside { 0.0 } else { 1.0 }),
         };
         let name = match south {
             Some(true) => "south pole".to_string(),
@@ -110,7 +114,7 @@ pub fn ends(cam: &Cam, sky: &Sky, w: usize, h: usize, field_known: bool, lat_deg
         Cam::Fisheye(_) if far.outside_deg > NEAR_DEG => (false, None),
         Cam::Fisheye(_) if !field_known => (false, Some("the lens field is not measured (no image circle, no --fov), so the place of the far end is not known".to_string())),
         Cam::Fisheye(_) => (true, None),
-        Cam::Equirect(_) => (lat_deg.abs() <= NEAR_DEG, None),
+        Cam::Equirect(_) | Cam::Panorama(_) => (lat_deg.abs() <= NEAR_DEG, None),
     };
     TwoPole { ends: [vis, far], active, off_reason, split: None, equator: lat_deg.abs() < EQUATOR_DEG, sign_known: sky.south.is_some() }
 }
@@ -125,17 +129,15 @@ fn half_dir(pole: V3) -> Option<V3> {
 fn combine(pole: V3, south: Option<bool>, axes: [V3; 2], points: [usize; 2]) -> Option<Split> {
     let hp = half_dir(pole)?;
     let z = [0.0, 0.0, 1.0];
-    let a0 = {
-        let e = if dot(axes[0], hp) >= 0.0 { axes[0] } else { scale(axes[0], -1.0) };
-        angle(e, z).to_degrees()
-    };
-    let a1 = {
-        let e = if dot(axes[1], hp) <= 0.0 { axes[1] } else { scale(axes[1], -1.0) };
-        angle(e, z).to_degrees()
-    };
+    let e0 = if dot(axes[0], hp) >= 0.0 { axes[0] } else { scale(axes[0], -1.0) };
+    let e1 = if dot(axes[1], hp) <= 0.0 { axes[1] } else { scale(axes[1], -1.0) };
+    let (a0, a1) = (angle(e0, z).to_degrees(), angle(e1, z).to_degrees());
+    let az = |e: V3| e[1].atan2(e[0]).to_degrees();
+    let az_sep = (az(e0) - az(e1)).rem_euclid(360.0);
+    let az_sep_deg = az_sep.min(360.0 - az_sep);
     let sg = if south == Some(true) { -1.0 } else { 1.0 };
     let (l0, l1) = (sg * (90.0 - a0), sg * (a1 - 90.0));
-    Some(Split { points, angle_deg: [a0, a1], sum_deg: a0 + a1, lat_deg: [l0, l1], mean_deg: (l0 + l1) / 2.0, diff_deg: l0 - l1 })
+    Some(Split { points, angle_deg: [a0, a1], sum_deg: a0 + a1, lat_deg: [l0, l1], mean_deg: (l0 + l1) / 2.0, diff_deg: l0 - l1, az_sep_deg })
 }
 
 const TRACK_OPTS: lm::Opts = lm::Opts { soft_l1: Some(2.0), jac_scale: false };

@@ -20,6 +20,8 @@ pub enum Kind {
     Fisheye,
     Equirect,
     Photo,
+    /// A stitched panorama (one photo): azimuth across, altitude by a vertical rule.
+    Panorama,
 }
 
 impl Kind {
@@ -28,6 +30,7 @@ impl Kind {
             Kind::Fisheye => "fisheye",
             Kind::Equirect => "equirect",
             Kind::Photo => "photo",
+            Kind::Panorama => "panorama",
         }
     }
 }
@@ -39,7 +42,8 @@ impl std::str::FromStr for Kind {
             "fisheye" | "fulldome" => Ok(Kind::Fisheye),
             "equirect" | "360" => Ok(Kind::Equirect),
             "photo" => Ok(Kind::Photo),
-            o => Err(format!("unknown kind '{o}': use fisheye, equirect or photo")),
+            "panorama" | "pano" => Ok(Kind::Panorama),
+            o => Err(format!("unknown kind '{o}': use fisheye, equirect, photo or panorama")),
         }
     }
 }
@@ -182,6 +186,8 @@ pub struct Analysis {
     pub mirrored: bool,
     /// Why no fixed-or-drifting verdict is given; empty when it is.
     pub no_verdict: Vec<String>,
+    /// Panorama: each vertical rule with its median streak miss (deg), horizon row and scale.
+    pub pano_rules: Vec<(crate::camera::VRule, f64, f64, f64)>,
     /// "footage_only" or "with_checks".
     pub mode: &'static str,
     pub metadata: Option<crate::metadata::Metadata>,
@@ -334,6 +340,7 @@ pub fn scale_cam(cam: &Cam, f: f64, w: usize, h: usize) -> Cam {
     match *cam {
         Cam::Fisheye(c) => Cam::Fisheye(Fisheye { cx: c.cx * f, cy: c.cy * f, k: c.k * f, model: c.model }),
         Cam::Equirect(_) => Cam::Equirect(Equirect { w, h }),
+        Cam::Panorama(p) => Cam::Panorama(crate::camera::Panorama { x0: p.x0 * f, y0: p.y0 * f, f: p.f * f, ..p }),
     }
 }
 
@@ -481,7 +488,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         None if is_equirect(w, h) => Kind::Equirect,
         None => Kind::Fisheye,
     };
-    if kind == Kind::Photo && frames.len() > 1 {
+    if matches!(kind, Kind::Photo | Kind::Panorama) && frames.len() > 1 {
         notes.push(format!("Photo mode on a frame sequence: the last frame ({}) is used as the photo.", last.file_name().and_then(|s| s.to_str()).unwrap_or("")));
     }
     let (mut track, mut photo, mut detect, mut heads_total) = (None, None, None, 0);
@@ -496,17 +503,24 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let (mut outside_heads, mut circle_full) = (0, None);
     let mut lat_checks = LatChecks::default();
     let mut lens_check: Option<LensDbResult> = None;
+    let mut pano_rules: Vec<(crate::camera::VRule, f64, f64, f64)> = vec![];
     let mut static_boxes: Vec<[u32; 4]> = vec![];
     let mut split_src: Option<(Vec<[f64; 4]>, Model, Vec<f64>)> = None;
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
         LensRow { model: l, params: 3 + l.extra(), median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
     };
-    let (cam, s, turn) = if kind == Kind::Photo {
+    let (cam, s, turn) = if matches!(kind, Kind::Photo | Kind::Panorama) {
         progress("photo: fitting the pole to the streak directions", 0.1);
         let (_, _, gray_last) = load_gray_m(&last, o.mirrored)?;
-        let eq = is_equirect(w, h);
-        let (fits, best) = photo::fit(&gray_last, w, h, eq, o.center, o.fov, o.lens)?;
+        let eq = is_equirect(w, h) || kind == Kind::Panorama;
+        let (fits, best) = if kind == Kind::Panorama {
+            let (f, b, rows) = photo::fit_panorama(&gray_last, w, h, &o.masks)?;
+            pano_rules = rows;
+            (f, b)
+        } else {
+            photo::fit(&gray_last, w, h, eq, o.center, o.fov, o.lens)?
+        };
         if !eq {
             miss_unit = "deg";
             lenses = fits.iter().filter_map(|p| match p.cam { Cam::Fisheye(c) => Some(fish_row(c.model, &c, p.s, p.median_deg, p.p75_deg, p.p90_deg, p.by_radius.clone())), _ => None }).collect();
@@ -683,7 +697,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             };
             f.theta_at(r).min(f.model.max_theta()).min(std::f64::consts::PI)
         }
-        Cam::Equirect(_) => std::f64::consts::PI,
+        Cam::Equirect(_) | Cam::Panorama(_) => std::f64::consts::PI,
     };
     let mut sky = Sky::new(&cam, s, turn, o.lat, lim);
     if let Some(t) = o.dec_top {
@@ -691,7 +705,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     }
     let lat_est = Some(LatEstimate::new(s, sky.south, &boot, boot_method));
     // both ends of the axis: the far end near the covered sky turns on the two-pole layout and the split fit
-    let field_known = photo.as_ref().is_none_or(|p| p.circle.is_some() || o.fov.is_some());
+    let field_known = kind == Kind::Panorama || photo.as_ref().is_none_or(|p| p.circle.is_some() || o.fov.is_some());
     let mut two_pole = crate::twopole::ends(&cam, &sky, w, h, field_known, sky::lat_from_axis(s));
     if two_pole.active {
         if o.dec_top.is_none() {
@@ -793,6 +807,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             (p.0, p.1)
         }
         Cam::Equirect(e) => e.pix(sky.pole),
+        Cam::Panorama(p) => p.pix(sky.pole),
     };
     let pole_axis_deg = angle(sky.pole, [0.0, 0.0, 1.0]).to_degrees();
 
@@ -823,7 +838,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             }
             match src_cam {
                 Cam::Fisheye(f) => f.theta_at((x - f.cx).hypot(y - f.cy)) <= lim * 0.99,
-                Cam::Equirect(_) => true,
+                Cam::Equirect(_) | Cam::Panorama(_) => true,
             }
         };
         let fit = crate::horizon::Fit { cam: &src_cam, pole: sky.pole, south: sky.south, boot_axes: &boot, lat_camera_up: lat_est.as_ref().map(|e| e.deg) };
@@ -1053,6 +1068,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         lat: lat_checks,
         mirrored: o.mirrored,
         no_verdict,
+        pano_rules,
         mode: if o.with_checks { "with_checks" } else { "footage_only" },
         metadata,
         lens_check,
@@ -1066,7 +1082,7 @@ impl Analysis {
     pub fn fov_deg(&self) -> Option<f64> {
         match self.cam {
             Cam::Fisheye(f) => Some(f.fov_deg(self.w.min(self.h))),
-            Cam::Equirect(_) => None,
+            Cam::Equirect(_) | Cam::Panorama(_) => None,
         }
     }
 

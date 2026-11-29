@@ -38,7 +38,7 @@ impl Sky {
         let pole = if s[2] >= 0.0 { s } else { scale(s, -1.0) };
         // The sky turns about the axis that points to the south celestial pole by a positive angle (right-handed frame).
         let south = turn.map(|a| dot(scale(s, a.signum()), pole) > 0.0).or(lat.map(|l| l < 0.0));
-        let equirect = matches!(cam, Cam::Equirect(_));
+        let equirect = cam.level();
         let (zenith, zenith_from, lat_deg, lat_measured) = if equirect {
             let alt = pole[2].clamp(-1.0, 1.0).asin().to_degrees();
             let l = match south {

@@ -83,6 +83,7 @@ fn predicted(cam: &Cam, s: V3, x: f64, y: f64, wrap: f64) -> Option<f64> {
     let (x2, y2) = match cam {
         Cam::Fisheye(f) => { let p = f.pix(v2); (p.0, p.1) }
         Cam::Equirect(e) => e.pix(v2),
+        Cam::Panorama(p) => p.pix(v2),
     };
     let mut dx = x2 - x;
     if wrap > 0.0 {
@@ -152,7 +153,7 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half
         .copied()
         .filter(|&(x, y, _)| match cam {
             Cam::Fisheye(l) => l.theta_at((x - l.cx).hypot(y - l.cy)) < lim * 0.98,
-            Cam::Equirect(_) => true,
+            Cam::Equirect(_) | Cam::Panorama(_) => true,
         })
         .collect();
     if pts.len() < 50 {
@@ -198,7 +199,7 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half
                 })
                 .collect()
         }
-        Cam::Equirect(_) => vec![],
+        Cam::Equirect(_) | Cam::Panorama(_) => vec![],
     };
     Ok(PhotoFit {
         cam,
@@ -276,4 +277,138 @@ mod tests {
         let pole = if f.s[2] >= 0.0 { f.s } else { scale(f.s, -1.0) };
         assert!(angle(pole, s).to_degrees() < 1.0, "pole off by {} deg", angle(pole, s).to_degrees());
     }
+
+    #[test]
+    fn panorama_rule_and_pole() {
+        use crate::camera::{Panorama, VRule};
+        let (w, h) = (1600usize, 500usize);
+        // pole 3 deg above the horizon at azimuth -60 deg (left of centre), so both ends are in the frame
+        let (alt, az) = (3f64.to_radians(), -60f64.to_radians());
+        let s = [alt.cos() * az.cos(), -alt.cos() * az.sin(), alt.sin()];
+        for rule in VRule::ALL {
+            let cam = Panorama { x0: w as f64 / 2.0, y0: 380.0, f: w as f64 / (1.4 * PI), rule };
+            let mut img = vec![0u8; w * h];
+            let mut st = 5u64;
+            let mut rnd = || {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (st >> 11) as f64 / (1u64 << 53) as f64
+            };
+            for _ in 0..900 {
+                let z = rnd() * 0.97;
+                let ph = rnd() * 2.0 * PI;
+                let v = [(1.0 - z * z).sqrt() * ph.cos(), (1.0 - z * z).sqrt() * ph.sin(), z];
+                let pts: Vec<_> = (0..40).map(|t| rotate(v, s, 0.006 * t as f64)).filter(|v| v[2] > 0.02).map(|v| cam.pix(v)).collect();
+                for p in pts.windows(2).filter(|p| (p[0].0 - p[1].0).abs() < 50.0) {
+                    line(&mut img, w, h, 1, (p[0].0, p[0].1), (p[1].0, p[1].1), &[200], 1.5);
+                }
+            }
+            let (fs, best, _) = fit_panorama(&img, w, h, &[]).unwrap();
+            let f = &fs[best];
+            let Cam::Panorama(got) = f.cam else { panic!() };
+            let pole = if f.s[2] >= 0.0 { f.s } else { scale(f.s, -1.0) };
+            let a = pole[2].asin().to_degrees();
+            assert_eq!(got.rule, rule);
+            assert!((a - 3.0).abs() < 0.5 && (got.y0 - 380.0).abs() < 5.0, "{rule:?}: pole altitude {a}, horizon row {}", got.y0);
+        }
+    }
+}
+
+/// Stitched panorama: for each vertical rule, the scale f, the horizon row and the pole axis fitted to the streak
+/// directions. `masks`: regions to leave out (x, y, w, h). Returns the fits, the index of the lowest median miss, and per rule (rule, median miss deg, horizon row, f).
+#[allow(clippy::type_complexity)]
+pub fn fit_panorama(gray: &[u8], w: usize, h: usize, masks: &[[f64; 4]]) -> Result<(Vec<PhotoFit>, usize, Vec<(crate::camera::VRule, f64, f64, f64)>), String> {
+    use crate::camera::{Panorama, VRule};
+    let f = w.max(h).div_ceil(1600).max(1);
+    let (sw, sh) = (w / f, h / f);
+    let mut small = GrayF::new(sw, sh);
+    for y in 0..sh {
+        for x in 0..sw {
+            let mut a = 0f32;
+            for yy in y * f..(y + 1) * f {
+                for xx in x * f..(x + 1) * f {
+                    a += gray[yy * w + xx] as f32;
+                }
+            }
+            small.d[y * sw + x] = a / (f * f) as f32;
+        }
+    }
+    let (ang, coh, tr) = structure(&small, 1.0, 3.0);
+    let t60 = percentile(&tr, 60.0);
+    let margin = 0.02 * w.min(h) as f64;
+    let mut pts: Vec<(f64, f64, f64)> = (0..sw * sh)
+        .filter(|&i| coh[i] > 0.6 && tr[i] > t60 && small.d[i] < 245.0)
+        .map(|i| (((i % sw) as f64 + 0.5) * f as f64 - 0.5, ((i / sw) as f64 + 0.5) * f as f64 - 0.5, ang[i]))
+        .filter(|&(x, y, _)| x > margin && y > margin && x < w as f64 - margin && y < h as f64 - margin)
+        .filter(|&(x, y, _)| !masks.iter().any(|m| x >= m[0] && x < m[0] + m[2] && y >= m[1] && y < m[1] + m[3]))
+        .collect();
+    if pts.len() < 50 {
+        return Err("too few clear streaks in the panorama to fit a pole".into());
+    }
+    if pts.len() > 20000 {
+        let step = pts.len() as f64 / 20000.0;
+        pts = (0..20000).map(|k| pts[(k as f64 * step) as usize]).collect();
+    }
+    let opts = OPTS;
+    let x0 = w as f64 / 2.0;
+    let cam_of = |rule: VRule, q: &[f64]| Cam::Panorama(Panorama { x0, y0: q[1], f: q[0].abs().max(1.0), rule });
+    let mut fits = vec![];
+    let mut rows = vec![];
+    for rule in VRule::ALL {
+        let res_on = |pts: &[(f64, f64, f64)], q: &[f64]| -> Vec<f64> {
+            let cam = cam_of(rule, q);
+            let Cam::Panorama(pc) = cam else { unreachable!() };
+            let s = axis(q[2], q[3]);
+            // a row outside the rule's range, or a point on the axis, has no predicted direction: full miss
+            pts.iter().map(|&(x, y, m)| if pc.valid(y) { predicted(&cam, s, x, y, 0.0).map_or(1.0, |p| (m - p).sin()) } else { 1.0 }).collect()
+        };
+        let res = |q: &[f64]| res_on(&pts, q);
+        // the starts run on a subset; the best one is refined on all points
+        let sub: Vec<(f64, f64, f64)> = pts.iter().step_by((pts.len() / 3000).max(1)).copied().collect();
+        let mut starts = vec![];
+        for fs in [2.0 * PI, 1.5 * PI, PI] {
+            for yf in [0.5, 0.7, 0.85] {
+                for u0 in [45.0f64, 85.0] {
+                    for w0 in 0..8 {
+                        starts.push(vec![w as f64 / fs, h as f64 * yf, u0.to_radians(), (w0 as f64 * 45.0).to_radians()]);
+                    }
+                }
+            }
+        }
+        let best = starts
+            .par_iter()
+            .map(|x0| {
+                let r = lm::solve_opts(|q: &[f64]| res_on(&sub, q), x0, opts);
+                (lm::robust_cost(&r.fun, &opts), r)
+            })
+            .filter(|(c, r)| c.is_finite() && r.x[0].abs() > 0.05 * w as f64 / PI && r.x[0].abs() < 20.0 * w as f64)
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, r0)) = best else { continue };
+        let r = lm::solve_opts(res, &r0.x, opts);
+        let cost = lm::robust_cost(&r.fun, &opts);
+        let e: Vec<f64> = r.fun.iter().map(|v| v.clamp(-1.0, 1.0).asin().abs().to_degrees()).collect();
+        let cam = cam_of(rule, &r.x);
+        let med = percentile(&e, 50.0);
+        rows.push((rule, med, r.x[1], r.x[0].abs()));
+        fits.push(PhotoFit {
+            cam,
+            s: axis(r.x[2], r.x[3]),
+            u: r.x[2],
+            w: r.x[3],
+            points: pts.len(),
+            lens_from: format!("panorama, {} rule; scale and horizon row fitted from the streaks", rule.name()),
+            circle: None,
+            cost,
+            median_deg: med,
+            p75_deg: percentile(&e, 75.0),
+            p90_deg: percentile(&e, 90.0),
+            by_radius: vec![],
+            resid_deg: e,
+            pts: pts.clone(),
+        });
+    }
+    if fits.is_empty() {
+        return Err("the panorama fit did not converge".into());
+    }
+    let best = (0..fits.len()).min_by(|&a, &b| fits[a].median_deg.total_cmp(&fits[b].median_deg)).unwrap();
+    Ok((fits, best, rows))
 }

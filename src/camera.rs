@@ -265,18 +265,111 @@ impl Equirect {
     }
 }
 
+/// Vertical rule of a stitched panorama: altitude from u = (horizon row - y) / f.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VRule {
+    /// alt = u
+    Equirect,
+    /// alt = atan(u)
+    Cylindrical,
+    /// alt = 2 atan(exp u) - 90 deg
+    Mercator,
+}
+
+impl VRule {
+    pub const ALL: [VRule; 3] = [VRule::Equirect, VRule::Cylindrical, VRule::Mercator];
+    pub fn name(self) -> &'static str {
+        match self {
+            VRule::Equirect => "equirectangular",
+            VRule::Cylindrical => "cylindrical",
+            VRule::Mercator => "Mercator",
+        }
+    }
+    pub fn formula(self) -> &'static str {
+        match self {
+            VRule::Equirect => "altitude = u",
+            VRule::Cylindrical => "altitude = atan u",
+            VRule::Mercator => "altitude = 2 atan(exp u) − 90°",
+        }
+    }
+    pub fn alt(self, u: f64) -> f64 {
+        match self {
+            VRule::Equirect => u.clamp(-PI / 2.0, PI / 2.0),
+            VRule::Cylindrical => u.atan(),
+            VRule::Mercator => 2.0 * u.exp().atan() - PI / 2.0,
+        }
+    }
+    pub fn u(self, alt: f64) -> f64 {
+        match self {
+            VRule::Equirect => alt,
+            VRule::Cylindrical => alt.clamp(-1.55, 1.55).tan(),
+            VRule::Mercator => (PI / 4.0 + alt.clamp(-1.55, 1.55) / 2.0).tan().ln(),
+        }
+    }
+}
+
+/// Stitched horizontal panorama: the column gives the azimuth (x - x0) / f, the row the altitude by the vertical rule
+/// from u = (y0 - y) / f, y0 the row of the horizon; one scale f (px per radian) across and up. The rows are taken
+/// as level: the streaks fix the axis but not a tilt about it, so the tilt comes from the horizon check.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Panorama {
+    pub x0: f64,
+    pub y0: f64,
+    pub f: f64,
+    pub rule: VRule,
+}
+
+impl Panorama {
+    /// Row u inside the range of the vertical rule.
+    pub fn valid(&self, y: f64) -> bool {
+        self.rule != VRule::Equirect || ((self.y0 - y) / self.f).abs() < PI / 2.0 - 0.01
+    }
+    pub fn ray(&self, x: f64, y: f64) -> V3 {
+        let az = (x - self.x0) / self.f;
+        let alt = self.rule.alt((self.y0 - y) / self.f);
+        [alt.cos() * az.cos(), -alt.cos() * az.sin(), alt.sin()]
+    }
+    pub fn pix(&self, v: V3) -> (f64, f64) {
+        let az = (-v[1]).atan2(v[0]);
+        let alt = v[2].clamp(-1.0, 1.0).asin();
+        (self.x0 + az * self.f, self.y0 - self.rule.u(alt) * self.f)
+    }
+    /// Azimuth span of a frame w px wide, degrees.
+    pub fn span_deg(&self, w: usize) -> f64 {
+        (w as f64 / self.f).to_degrees()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(tag = "model")]
 pub enum Cam {
     Fisheye(Fisheye),
     Equirect(Equirect),
+    Panorama(Panorama),
 }
 
 impl Cam {
+    /// Pixel of a direction, whatever the covered sky.
+    pub fn pixel(&self, v: V3) -> (f64, f64) {
+        match self {
+            Cam::Fisheye(f) => {
+                let p = f.pix(v);
+                (p.0, p.1)
+            }
+            Cam::Equirect(e) => e.pix(v),
+            Cam::Panorama(p) => p.pix(v),
+        }
+    }
+    /// True for a frame whose up direction is the zenith (360 frame, panorama).
+    pub fn level(&self) -> bool {
+        !matches!(self, Cam::Fisheye(_))
+    }
     pub fn ray(&self, x: f64, y: f64) -> V3 {
         match self {
             Cam::Fisheye(f) => f.ray(x, y),
             Cam::Equirect(e) => e.ray(x, y),
+            Cam::Panorama(p) => p.ray(x, y),
         }
     }
     /// Pixel of a direction, or None when it is outside the part of the sky the frame covers (`lim`: radians from the lens axis).
@@ -287,6 +380,7 @@ impl Cam {
                 (th <= lim).then_some((x, y))
             }
             Cam::Equirect(e) => Some(e.pix(v)),
+            Cam::Panorama(p) => Some(p.pix(v)),
         }
     }
 }

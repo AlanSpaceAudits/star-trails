@@ -553,6 +553,7 @@ fn turn(cam: &Cam, s: V3, a: f64, x: f64, y: f64) -> (f64, f64) {
             (p.0, p.1)
         }
         Cam::Equirect(e) => e.pix(v),
+        Cam::Panorama(p) => p.pix(v),
     }
 }
 
