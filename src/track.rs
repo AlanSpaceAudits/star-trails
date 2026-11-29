@@ -508,14 +508,29 @@ pub fn pairs(heads: &[Vec<(f64, f64)>], d: &Detect) -> Vec<[f64; 4]> {
     let mut k = 0;
     while k + d.step < heads.len() {
         let (a, b) = (&heads[k], &heads[k + d.step]);
+        let c = heads.get(k + 2 * d.step);
         k += 3;
         if a.len() < 5 || b.len() < 5 {
             continue;
         }
-        for (p, j) in a.iter().zip(nearest(b, a, d.max_dist)) {
-            if let Some(j) = j {
-                out.push([p.0, p.1, b[j].0, b[j].1]);
+        let back = nearest(a, b, d.max_dist);
+        for (i, (p, j)) in a.iter().zip(nearest(b, a, d.max_dist)).enumerate() {
+            let Some(j) = j else { continue };
+            // the match must be mutual
+            if back[j] != Some(i) {
+                continue;
             }
+            let q = b[j];
+            // a star moves smoothly: the same step again must land on a head near q + (q - p); a random
+            // neighbour does not. Without heads at k + 2 step the pair is kept.
+            if let Some(c) = c.filter(|c| c.len() >= 5) {
+                let pred = (2.0 * q.0 - p.0, 2.0 * q.1 - p.1);
+                let tol = 1.0 + 0.3 * (q.0 - p.0).hypot(q.1 - p.1);
+                if !c.iter().any(|r| (r.0 - pred.0).hypot(r.1 - pred.1) < tol) {
+                    continue;
+                }
+            }
+            out.push([p.0, p.1, q.0, q.1]);
         }
     }
     out
@@ -851,6 +866,13 @@ pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle
                     }
                 }
                 let mut starts = vec![];
+                // the equidistant solution itself, with the scale matched at 60 deg (exact for rules that contain it)
+                let t60 = 60f64.to_radians();
+                let l0 = l.with(&vec![0.0; l.extra()]);
+                let mut v = vec![c0.cx, c0.cy, c0.k * t60 / l0.fwd(t60)];
+                v.extend(vec![0.0; l.extra()]);
+                v.extend([eqd.u, eqd.w, eqd.a]);
+                starts.push(v);
                 for k0 in ks {
                     for du in [0.0, 0.2, -0.2] {
                         let mut v = vec![c0.cx, c0.cy, k0];
@@ -951,6 +973,19 @@ pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pairs_need_smooth_motion() {
+        let d = Detect { step: 1, ..Detect::new(1024.0, 1) };
+        // six stars moving 2 px per frame to the right
+        let f = |t: f64| -> Vec<(f64, f64)> { (0..6).map(|i| (100.0 + 50.0 * i as f64 + 2.0 * t, 200.0)).collect() };
+        let (a, mut b, c) = (f(0.0), f(1.0), f(2.0));
+        // a stray head nearer to star 0 than its true next place, off the line of motion
+        b.push((100.5, 201.0));
+        let p = pairs(&[a, b, c], &d);
+        assert_eq!(p.len(), 5, "{p:?}");
+        assert!(p.iter().all(|q| (q[2] - q[0] - 2.0).abs() < 1e-9 && q[3] == q[1]));
+    }
     use super::*;
     use crate::camera::{normalize, rotate, Equirect};
 

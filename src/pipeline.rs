@@ -569,6 +569,10 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             }
         }
         let pr = track::pairs(&sc.heads, &d);
+        // ponytail: study hook, writes the pairs and the circle for offline refits
+        if let Ok(path) = std::env::var("STAR_TRAILS_DUMP_PAIRS") {
+            let _ = std::fs::write(path, serde_json::to_string(&serde_json::json!({"w": dw, "h": dh, "circle": circ, "step": d.step, "pairs": pr})).unwrap_or_default());
+        }
         let fd = d.factor as f64;
         let (t, model) = if equirect {
             progress(&format!("fit: {} head pairs, 48 starts", pr.len()), 0.5);
