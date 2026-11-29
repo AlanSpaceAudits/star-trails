@@ -712,8 +712,13 @@ coherence     = sqrt((Jxx - Jyy)² + 4 Jxy²) / (Jxx + Jyy)
 Points with coherence above 0.6 and a trace above its 60th percentile are kept (up to 20,000).
 For a trial axis s, a star at direction v moves along s x v. That direction is projected into the image.
 The fit turns s until the predicted directions match the measured ones.
-The fisheye lens comes from `--fov` and `--center`, or from the image circle (taken as 180 deg), or from the frame (180 deg across the shorter side).
-With `--lens auto` each of the four models is tried and the lowest median angle miss is used.
+The lens comes from `--fov` and `--center`, or from the image circle (taken as 180 deg). With neither, the scale and the lens centre are
+fitted from the streaks too, starting from 180 deg across the shorter side and the frame centre.
+The fit starts from a grid of axes and from where the streak normals meet: every streak point votes along the line through it
+perpendicular to the streak, and trails that circle one point send their lines through it. Up to two peaks are used, one for each
+end of the axis. One axis then explains the streaks on both sides, so trails that curve the opposite way below the far pole help fix it.
+With `--lens auto` each rule without extra parameters is tried and the lowest median angle miss is used.
+When the median angle miss is over 2.5°, the circles do not follow the streaks: the results say "No verdict: the fit is not good enough".
 
 ### Zenith and latitude
 

@@ -128,6 +128,7 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
         (None, Some((x, y, _))) => (x, y, format!("centre of the image circle ({x:.1}, {y:.1})")),
         (None, None) => (w as f64 / 2.0, h as f64 / 2.0, "centre of the frame".to_string()),
     };
+    let seeds = normal_peaks(&cand, w, h);
     // a photo gives no lens parameters beyond the scale: the rules with fitted extras are not tried
     let models = lens.map_or(Lens::ALL.iter().copied().filter(|l| l.extra() == 0).collect(), |l| vec![l]);
     let fits: Vec<PhotoFit> = models
@@ -140,14 +141,75 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
             };
             let cam = Fisheye { cx, cy, k, model: l };
             let lim = cam.theta_at((w as f64).hypot(h as f64) / 2.0).min(PI / 2.0 * 1.02);
-            fit_cam(&cand, Cam::Fisheye(cam), lim, format!("{} lens; {c_from}; {k_from}", l.name()), half_side).map(|f| PhotoFit { circle, ..f })
+            let k_free = fov_deg.is_none() && circle.is_none();
+            fit_cam_seeded(&cand, Cam::Fisheye(cam), lim, format!("{} lens; {c_from}; {k_from}", l.name()), half_side, k_free, &seeds).map(|f| PhotoFit { circle, ..f })
         })
         .collect::<Result<_, _>>()?;
     let best = (0..fits.len()).min_by(|&a, &b| fits[a].median_deg.total_cmp(&fits[b].median_deg)).unwrap();
     Ok((fits, best))
 }
 
+/// Centres of concentric streaks: every streak point votes along the line through it perpendicular to the streak; for
+/// trails that circle one point those lines meet there. Returns up to two peaks (pixels), the second at least a quarter
+/// of the frame from the first and with at least 40 % of its votes: both ends of the axis can show up.
+pub fn normal_peaks(pts: &[(f64, f64, f64)], w: usize, h: usize) -> Vec<(f64, f64)> {
+    let ext = w.max(h) as f64;
+    let cell = (ext / 200.0).max(1.0);
+    let (x0, y0) = (-1.5 * ext, -1.5 * ext);
+    let n = ((ext * 4.0) / cell) as usize;
+    let mut acc = vec![0f32; n * n];
+    let step = (pts.len() / 8000).max(1);
+    for &(x, y, m) in pts.iter().step_by(step) {
+        let (nx, ny) = (-m.sin(), m.cos());
+        let mut last = usize::MAX;
+        let mut t = -3.0 * ext;
+        while t <= 3.0 * ext {
+            let (gx, gy) = ((x + t * nx - x0) / cell, (y + t * ny - y0) / cell);
+            if gx >= 0.0 && gy >= 0.0 && (gx as usize) < n && (gy as usize) < n {
+                let i = gy as usize * n + gx as usize;
+                if i != last {
+                    acc[i] += 1.0;
+                    last = i;
+                }
+            }
+            t += 0.5 * cell;
+        }
+    }
+    // 5 x 5 box sum, then the strongest cells
+    let mut sm = vec![0f32; n * n];
+    for gy in 2..n.saturating_sub(2) {
+        for gx in 2..n - 2 {
+            let mut a = 0.0;
+            for dy in 0..5 {
+                for dx in 0..5 {
+                    a += acc[(gy + dy - 2) * n + gx + dx - 2];
+                }
+            }
+            sm[gy * n + gx] = a;
+        }
+    }
+    let at = |i: usize| (x0 + ((i % n) as f64 + 0.5) * cell, y0 + ((i / n) as f64 + 0.5) * cell);
+    let Some(i1) = (0..n * n).max_by(|&a, &b| sm[a].total_cmp(&sm[b])) else { return vec![] };
+    let p1 = at(i1);
+    let mut out = vec![p1];
+    if let Some(i2) = (0..n * n).filter(|&i| {
+        let p = at(i);
+        (p.0 - p1.0).hypot(p.1 - p1.1) > 0.25 * ext
+    }).max_by(|&a, &b| sm[a].total_cmp(&sm[b])) {
+        if sm[i2] >= 0.4 * sm[i1] {
+            out.push(at(i2));
+        }
+    }
+    out
+}
+
 fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half_side: f64) -> Result<PhotoFit, String> {
+    fit_cam_seeded(cand, cam, lim, lens_from, half_side, false, &[])
+}
+
+/// As `fit_cam`, with the lens scale fitted too when `k_free` (no image circle and no --fov to fix it), and axis starts
+/// from the pixels in `seeds` (the peaks of `normal_peaks`).
+fn fit_cam_seeded(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half_side: f64, k_free: bool, seeds: &[(f64, f64)]) -> Result<PhotoFit, String> {
     let mut pts: Vec<(f64, f64, f64)> = cand
         .iter()
         .copied()
@@ -163,12 +225,34 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half
         let step = pts.len() as f64 / 20000.0;
         pts = (0..20000).map(|k| pts[(k as f64 * step) as usize]).collect();
     }
-    let res = |q: &[f64]| residuals(&pts, &cam, q);
+    // q = (u, w) or (u, w, ln of the scale factor)
+    // q = (u, w) or (u, w, ln of the scale factor, centre shift x, y in units of the half side)
+    let cam_at = |q: &[f64]| match (cam, k_free) {
+        (Cam::Fisheye(f), true) => Cam::Fisheye(Fisheye { k: f.k * q[2].clamp(-3.0, 3.0).exp(), cx: f.cx + q[3].clamp(-0.5, 0.5) * half_side, cy: f.cy + q[4].clamp(-0.5, 0.5) * half_side, ..f }),
+        _ => cam,
+    };
+    let res = |q: &[f64]| residuals(&pts, &cam_at(q), q);
     let opts = OPTS;
     let mut starts = vec![];
-    for u0 in [10.0f64, 30.0, 50.0, 70.0, 90.0] {
-        for w0 in 0..8 {
-            starts.push(vec![u0.to_radians(), (w0 as f64 * 45.0).to_radians()]);
+    let scales: Vec<f64> = if k_free { vec![0.0, 0.7, 1.4] } else { vec![0.0] };
+    for &sc in &scales {
+        for u0 in [10.0f64, 30.0, 50.0, 70.0, 90.0] {
+            for w0 in 0..8 {
+                let mut v = vec![u0.to_radians(), (w0 as f64 * 45.0).to_radians()];
+                if k_free {
+                    v.extend([sc, 0.0, 0.0]);
+                }
+                starts.push(v);
+            }
+        }
+        for &(px, py) in seeds {
+            let c = cam_at(&[0.0, 0.0, sc, 0.0, 0.0]);
+            let v = c.ray(px, py);
+            let mut q = vec![v[2].clamp(-1.0, 1.0).acos(), v[1].atan2(v[0])];
+            if k_free {
+                q.extend([sc, 0.0, 0.0]);
+            }
+            starts.push(q);
         }
     }
     let (cost, r) = starts
@@ -202,12 +286,12 @@ fn fit_cam(cand: &[(f64, f64, f64)], cam: Cam, lim: f64, lens_from: String, half
         Cam::Equirect(_) | Cam::Panorama(_) => vec![],
     };
     Ok(PhotoFit {
-        cam,
+        cam: cam_at(&r.x),
         s: axis(r.x[0], r.x[1]),
         u: r.x[0],
         w: r.x[1],
         points: pts.len(),
-        lens_from,
+        lens_from: if k_free { format!("{lens_from}; scale fitted from the streaks") } else { lens_from },
         circle: None,
         cost,
         median_deg: percentile(&e, 50.0),
@@ -228,7 +312,7 @@ pub fn residuals(pts: &[(f64, f64, f64)], cam: &Cam, q: &[f64]) -> Vec<f64> {
         _ => 0.0,
     };
     let s = axis(q[0], q[1]);
-    pts.iter().map(|&(x, y, m)| predicted(cam, s, x, y, wrap).map_or(0.0, |p| (m - p).sin())).collect()
+    pts.iter().map(|&(x, y, m)| predicted(cam, s, x, y, wrap).map_or(1.0, |p| (m - p).sin())).collect()
 }
 
 /// Bootstrap of the photo pole: `n` resamples of the streak points (fixed seed), lens fixed, pole refitted.
@@ -276,6 +360,33 @@ mod tests {
         let f = &fs[0];
         let pole = if f.s[2] >= 0.0 { f.s } else { scale(f.s, -1.0) };
         assert!(angle(pole, s).to_degrees() < 1.0, "pole off by {} deg", angle(pole, s).to_degrees());
+    }
+
+    #[test]
+    fn wide_photo_pole_without_lens_data() {
+        // an ultra-wide rectilinear frame, the pole near the top right corner, trails curving round it; no image circle,
+        // no field given: the scale is fitted and the start comes from where the streak normals meet
+        let (w, h) = (972usize, 500usize);
+        let lens = Fisheye { cx: w as f64 / 2.0, cy: h as f64 / 2.0, k: 330.0, model: crate::camera::Lens::Rectilinear };
+        let s = lens.ray(900.0, 70.0);
+        let mut img = vec![0u8; w * h];
+        let mut st = 3u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for _ in 0..700 {
+            let v = lens.ray(rnd() * w as f64, rnd() * h as f64);
+            let pts: Vec<_> = (0..60).map(|t| lens.pix(rotate(v, s, 0.006 * t as f64))).filter(|p| p.2 < 1.4).collect();
+            for p in pts.windows(2) {
+                line(&mut img, w, h, 1, (p[0].0, p[0].1), (p[1].0, p[1].1), &[200], 1.5);
+            }
+        }
+        let (fs, best) = fit(&img, w, h, false, None, None, None).unwrap();
+        let f = &fs[best];
+        let Cam::Fisheye(c) = f.cam else { panic!() };
+        let (px, py, _) = c.pix(if dot(f.s, s) >= 0.0 { f.s } else { scale(f.s, -1.0) });
+        assert!(f.median_deg < 1.0 && (px - 900.0).hypot(py - 70.0) < 25.0, "{} {px} {py} {}", c.model.name(), f.median_deg);
     }
 
     #[test]
@@ -425,3 +536,4 @@ pub fn fit_panorama(gray: &[u8], w: usize, h: usize, masks: &[[f64; 4]]) -> Resu
     let best = (0..fits.len()).min_by(|&a, &b| fits[a].median_deg.total_cmp(&fits[b].median_deg)).unwrap();
     Ok((fits, best, rows))
 }
+
