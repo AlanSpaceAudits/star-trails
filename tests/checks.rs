@@ -249,3 +249,11 @@ fn npy_header_is_valid() {
     assert_eq!(f32::from_le_bytes(b[10 + hl + 4..10 + hl + 8].try_into().unwrap()), 2.0);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn mirror_verdict_needs_a_clear_margin() {
+    use star_trails::pipeline::mirror_clear;
+    assert!(mirror_clear(&[57, 39, 55, 575]));
+    assert!(!mirror_clear(&[32, 11, 9, 8])); // too few stars
+    assert!(!mirror_clear(&[120, 60, 10, 5])); // under 3 times the next
+}

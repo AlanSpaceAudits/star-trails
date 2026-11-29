@@ -83,17 +83,17 @@ star-trails analyze my_frames/ --lat -29.26 --out results/     # also compare wi
 | Measurement | Result |
 |---|---|
 | Star-head pairs fitted | 47,646 (mutual matches that continue with the same motion; 47,195 kept in the refit) |
-| Lens picked by the stars | equisolid (median miss 0.21 px; polynomial 0.21 with two more parameters, equidistant 0.47, brown 0.66, orthographic 0.68, stereographic 0.98) |
-| Pole from the lens axis | 61.35°. The latitude is not used in the fit. |
-| **Latitude from the stars** (camera pointed straight up) | **28.65° S ± 0.02°** (1 sd, 50 resamples of the pairs). La Silla is at 29.26° S: 0.61° apart, about 68 km. The optional catalog-star check puts the lens axis at 28.60° S, so the difference is the tilt of the camera, not the method. |
-| One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.38 / 1.11 px |
+| Lens picked by the stars | polynomial (median miss 0.209 px; equisolid 0.211, equidistant 0.47, brown 0.66, orthographic 0.68, stereographic 0.98; the information criterion keeps the two extra parameters) |
+| Pole from the lens axis | 61.36°. The latitude is not used in the fit. |
+| **Latitude from the stars** (camera pointed straight up) | **28.64° S ± 0.02°** (resampling and the method choices). La Silla is at 29.26° S: 0.62° apart, about 69 km. The optional catalog-star check puts the lens axis at 28.60° S, so the difference is the tilt of the camera, not the method. |
+| One rotation over 5 / 30 / 90 frames, footage | 0.24 / 0.29 / 0.55 px |
 | Same test, simulated fixed sky | 0.00 / 0.00 / 0.00 px |
-| Same test, simulated drifting sky | 1.62 / 9.27 / 22.8 px (58% of stars found at 90 frames) |
+| Same test, simulated drifting sky | 1.38 / 9.28 / 17.4 px (90% of stars found at 90 frames; only stars inside the frame are tried) |
 | Trail slope, real trails (median) | 0.005° of declination per degree turned |
 | Trail slope, simulated fixed sky | 0.000 |
 | Trail slope, simulated drifting sky | 0.246 |
 
-The real trails measure like the fixed sky, 45 times below the drifting sky.
+The real trails measure like the fixed sky, 50 times below the drifting sky.
 
 ## How it works
 
@@ -180,7 +180,7 @@ under four hypotheses (north or south pole, mirrored or not), the vote and match
 It only reports, at the top of the results:
 "Mirror check: the star pattern says this footage is mirrored left to right (south pole, mirrored; N stars matched). The analysis below uses the footage as given. Turn on 'mirrored' (--mirrored) to flip it."
 It changes nothing: the footage-only results stay as the footage gives them. In the window a "Flip and re-run" button sets "mirrored" and runs again;
-on the command line the hint names the flag. When the vote is not clear (fewer than 8 matched stars, or not twice the next hypothesis) the line says so.
+on the command line the hint names the flag. The verdict needs at least 50 matched stars and 3 times as many as the next hypothesis: a chance alignment of many heads gives tens of matches. On the dev and holdout pools (119 clips) 94 verdicts were clear, and every one named the pole the site can see; the cameras set to `--mirrored` by hand (ASK027, ASK036, ASK056, ASK070, ASK077) all came out mirrored, apart from two weak ASK036 nights that came out unclear. When the vote is not clear the line says so.
 The JSON holds `mirror_check`: the verdict, the matched stars of each hypothesis, the brightest matched stars and the seconds it took.
 `--no-mirror-check` skips it.
 
