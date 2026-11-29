@@ -1174,7 +1174,12 @@ pub fn shots(input: &Path, out: &Path, o: &Opts, mo: &MountOpts, min_frames: usi
     progress("shots: reading the video", 0.0);
     let (frames, _keep) = input_frames(input, mo.max_width)?;
     let tr = klt::track(&frames, &klt::TrackOpts { factor: 1, mirror: mo.mirror, max_n: 400, keep: None }, &|f| progress("shots: tracking and cuts", 0.1 + 0.3 * f))?;
-    let list = tr.shots();
+    // shots: hard cuts and crossfades between different views (the scene split), not only the hard cuts of the tracker
+    let thumbs: Vec<Vec<f32>> = {
+        use rayon::prelude::*;
+        frames.par_iter().map(|f| load_gray_m(f, mo.mirror).map(|(w, h, g)| crate::scenes::thumb(&g, w, h).0)).collect::<Result<_, _>>()?
+    };
+    let list = crate::scenes::split(&thumbs, 10).scenes;
     let mut rows = vec![];
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip").to_string();
     for (si, &(a, b)) in list.iter().enumerate() {

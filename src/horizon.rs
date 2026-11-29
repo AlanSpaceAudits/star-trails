@@ -655,6 +655,28 @@ pub fn section(a: &Analysis) -> Option<Section> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizon_latitude_ignores_the_tilt_camera_up_does_not() {
+        // a site at 38.7435 deg, the pole due north; the camera tipped 2.67 deg along the pole line, then 0 or 15 deg across
+        let phi = 38.7435f64.to_radians();
+        let pole_lvl: V3 = [phi.cos(), 0.0, phi.sin()];
+        let rot = |v: V3, ax: V3, a: f64| crate::camera::rotate(v, ax, a);
+        for across in [0.0f64, 15.0] {
+            // the camera frame: the level frame turned about y (along the pole line) and then about x (across it)
+            let to_cam = |v: V3| rot(rot(v, [0.0, 1.0, 0.0], -2.67f64.to_radians()), [1.0, 0.0, 0.0], -across.to_radians());
+            let (pole, zen) = (to_cam(pole_lvl), to_cam([0.0, 0.0, 1.0]));
+            let cam = Cam::Equirect(crate::camera::Equirect { w: 2000, h: 1000 });
+            let mut sky = Sky::new(&cam, pole, Some(-0.01), None, None, std::f64::consts::PI);
+            set_zenith(&mut sky, zen);
+            // the horizon latitude: 90 deg - angle(zenith, pole), whatever the tilt
+            assert!((sky.pole_alt_deg - 38.7435).abs() < 1e-6, "{across}: {}", sky.pole_alt_deg);
+            // the camera-up latitude: the pole's height above the lens horizon, cos(theta) = cos(across) sin(phi + along)
+            let up = pole[2].asin().to_degrees();
+            let expect = ((38.7435f64 + 2.67).to_radians().sin() * across.to_radians().cos()).asin().to_degrees();
+            assert!((up - expect).abs() < 0.05, "{across}: camera-up {up} expected {expect}");
+        }
+    }
     use crate::camera::{add, rotate, Fisheye, Lens};
     use crate::imgproc::line;
 

@@ -126,6 +126,8 @@ pub struct Scan {
     /// Share of star-pixel changes between frames that are a star leaving a pixel (near 0 when trails build up).
     pub leave_share: f64,
     pub last_used: usize,
+    /// Scenes of the clip: cuts and crossfades between different views (one scene for one fixed shot).
+    pub scenes: crate::scenes::Scenes,
     /// Frame gap of the differences that gave the heads (1 unless the stars move little against their size).
     pub diff_gap: usize,
     /// Cells (detection grid, side `cell`) where heads kept appearing: captions, lights.
@@ -335,6 +337,7 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
     let batch = 12;
     let (mut w, mut h) = (0, 0);
     let mut st: Vec<FrameStat> = vec![];
+    let mut thumbs: Vec<Vec<f32>> = vec![];
     let mut prev_hp: Option<Vec<u8>> = None;
     let mut i = 0;
     while i < frames.len() {
@@ -355,6 +358,7 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
             })
             .collect();
         st.extend(stats);
+        thumbs.extend(g.par_iter().map(|f| crate::scenes::thumb(&f.2, w, h).0).collect::<Vec<_>>());
         prev_hp = hps.into_iter().last();
         i = j;
         progress(0.3 * i as f32 / frames.len() as f32);
@@ -503,6 +507,7 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         last_used,
         static_cells,
         cell,
+        scenes: crate::scenes::split(&thumbs, 10),
         diff_gap: gap,
     })
 }

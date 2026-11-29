@@ -74,6 +74,7 @@ struct App {
     frame_range: String,
     frame_step: String,
     work_dir: String,
+    dim_ground: bool,
     interval: String,
     center_on_circle: bool,
     mirrored: bool,
@@ -126,6 +127,7 @@ impl Default for App {
             frame_range: String::new(),
             frame_step: String::new(),
             work_dir: settings_load("work_dir").unwrap_or_default(),
+            dim_ground: false,
             interval: String::new(),
             center_on_circle: false,
             mirrored: false,
@@ -222,6 +224,7 @@ impl App {
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
             frame_step: if self.frame_step.trim().is_empty() { 1 } else { self.frame_step.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("frame step: a whole number from 1")? },
             work_dir: (!self.work_dir.trim().is_empty()).then(|| PathBuf::from(self.work_dir.trim())),
+            dim_ground: self.dim_ground,
             center_on_circle: self.center_on_circle,
             mirrored: self.mirrored,
             pole: self.pole,
@@ -471,6 +474,9 @@ impl App {
             ui.end_row();
             ui.label("Footage");
             ui.checkbox(&mut self.mirrored, "mirrored (flip left to right)");
+            ui.end_row();
+            ui.label("Layouts");
+            ui.checkbox(&mut self.dim_ground, "dim the ground (below the horizon)");
             ui.end_row();
             let r = ui.label("Photo: pole in view");
             egui::ComboBox::from_id_salt("pole")

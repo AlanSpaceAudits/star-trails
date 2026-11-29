@@ -260,6 +260,13 @@ the pole of the rotation fit, the scatter (median deviation), the share of track
 of the per-track pole angle against the track's distance from the lens axis: near 0 when the lens rule fits, a slope when it stretches or squeezes the edge.
 On VERITAS: 340 tracks, 0.11° from the rotation-fit pole, slope 0.008°/°; on ASK056 (28 Nov): 131 tracks, 0.03°, slope -0.001°/°.
 
+**Scenes.** Every frame is reduced to a 96 px gray thumbnail. A run of frame differences above 5 times the clip's median (runs under 10 frames
+apart joined) is a cut or a crossfade when the median background of up to 30 frames before differs from the one after (correlation under 0.9);
+a light that comes and goes leaves the ground the same. `shots` splits a clip there. In the analysis the scenes give the place to cut when the camera
+moved: on a 360 video (Arches, frames 203..3317, three views joined by crossfades) the pole of the thirds of the clip lies 89° apart and the run stops with
+"The camera moved or the scene changed at frame 374 and 1133 and 2093; run each part separately (--frames): 203..320, 374..1103, 1133..2063, 2093..3317".
+A fixed camera whose light changes (twilight, cloud) keeps one pole and runs as one clip.
+
 **A camera that moved during the clip** (Kapali et al., 2025, Sec. 3.2, 5). The pole and the turn are fitted again on each third of the frames with the lens held.
 When the pole pixels of the thirds lie further apart than 3 times the spread of the resampled pole for a third of the pairs, the results say
 "The camera may have moved during the clip", give the frames, and give no latitude.

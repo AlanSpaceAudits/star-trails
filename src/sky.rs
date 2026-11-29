@@ -192,6 +192,29 @@ pub fn render(src: &image::RgbImage, cam: &Cam, sky: &Sky, w: usize, h: usize, c
     image::RgbImage::from_raw(w as u32, h as u32, d).unwrap()
 }
 
+/// Dims what lies below the horizon of `sky.zenith` in a 360 frame or a declination layout of size w x h (to 30 %),
+/// so the trails read clearly against the ground.
+pub fn dim_ground(img: &mut image::RgbImage, sky: &Sky, cel: bool) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if cel {
+                let span = (sky.dec_top + 90.0).to_radians();
+                let dec = sky.dec_top.to_radians() - (y as f64 + 0.5) / h as f64 * span;
+                sky.cel_v((x as f64 + 0.5) / w as f64 * TAU - PI, dec)
+            } else {
+                let az = (x as f64 + 0.5) / w as f64 * TAU;
+                let alt = PI / 2.0 - (y as f64 + 0.5) / h as f64 * PI;
+                sky.pano_v(az, alt)
+            };
+            if dot(v, sky.zenith) < 0.0 {
+                let p = img.get_pixel_mut(x as u32, y as u32);
+                p.0 = p.0.map(|c| (c as f64 * 0.3) as u8);
+            }
+        }
+    }
+}
+
 /// Line width for overlays, from the image size.
 pub fn line_w(w: usize) -> f64 {
     (w as f64 / 800.0).max(1.5)
@@ -230,6 +253,25 @@ pub fn circles_cel(img: &mut image::RgbImage, sky: &Sky) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_convention_pole_bottom_zenith_at_latitude() {
+        // a level 360 frame (zenith up); a northern sky at 38.74 deg and a southern sky at 29.26 deg
+        let cam = Cam::Equirect(Equirect { w: 2000, h: 1000 });
+        for (lat, turn) in [(38.74f64, 0.01f64), (-29.26, -0.01)] {
+            let alt = lat.abs().to_radians();
+            let s = [alt.cos(), 0.0, alt.sin()];
+            // the sense of rotation names the pole: a positive turn about the axis to the south pole
+            let s = if lat < 0.0 { s } else { crate::camera::scale(s, -1.0) };
+            let sky = Sky::new(&cam, s, Some(turn.abs()), None, None, std::f64::consts::PI);
+            assert_eq!(sky.south, Some(lat < 0.0), "{lat}");
+            let (_, dpole) = sky.hour_dec(sky.pole);
+            let (_, dzen) = sky.hour_dec([0.0, 0.0, 1.0]);
+            // the visible pole is the bottom row of the layout (dec -90); the zenith lies |latitude| from the far side
+            assert!((dpole.to_degrees() + 90.0).abs() < 1e-5 && (sky.cel_row(-90.0, 800) - 799.5).abs() < 1e-9, "{}", dpole.to_degrees());
+            assert!((dzen.to_degrees() + lat.abs()).abs() < 1e-6, "{lat}: zenith at {}", dzen.to_degrees());
+        }
+    }
     use crate::camera::{axis, Equirect, Fisheye};
 
     #[test]

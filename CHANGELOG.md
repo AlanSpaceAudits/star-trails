@@ -12,6 +12,9 @@ All releases of Star Trails. Dates are UTC.
   frames always deleted at the end (`--keep-frames` keeps them), leftover folders of ended runs removed at start; `--frame-step N` (window: "Frame step").
 - Only the chosen frames of a video are unpacked (`--frames`, `--frame-step`), named by their frame number; progress shows frames written and the time left; closing the window stops its ffmpeg and removes its frames.
 - A video tagged as spherical (equirectangular) is read as a 360 frame whatever its ratio (a 3840 × 2048 YouTube 360 file was taken for a fisheye); untagged ratios 1.8 to 2.1 too, with a note; the results give the kind and why.
+- Scenes: cuts and crossfades between views found from runs of frame differences where the ground changes; `shots` splits there.
+  A camera that moved or a scene change in a 360 video (the pole of the thirds of the clip apart) stops the run and names the parts to run separately.
+- `--dim-ground` (window: "dim the ground"): the ground below the horizon dimmed in the 360 frame and the declination layout.
 - README complete for every feature, with screenshots of every tab at 2x; this changelog.
 
 ## v0.2.6 (2026-11-29)

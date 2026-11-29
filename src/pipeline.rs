@@ -84,6 +84,8 @@ pub struct Opts {
     /// step (use every Nth frame).
     pub work_dir: Option<PathBuf>,
     pub keep_frames: bool,
+    /// Dim the ground (below the horizon of the zenith in use) in the 360 frame and the declination layout.
+    pub dim_ground: bool,
     pub frame_step: usize,
     /// Report whether the footage looks mirrored, from the pattern of the bright stars (on by default; changes nothing).
     pub mirror_check: bool,
@@ -106,7 +108,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, lon: None, time: None, lens_from: None, pole: None, interval: None, mirrored: false, mirror_check: true, work_dir: None, keep_frames: false, frame_step: 1, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, lon: None, time: None, lens_from: None, pole: None, interval: None, mirrored: false, mirror_check: true, work_dir: None, keep_frames: false, dim_ground: false, frame_step: 1, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
     }
 }
 
@@ -981,6 +983,8 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut notes = vec![];
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("star_trails").to_string();
     let mut tmp = None;
+    let mut scene_parts: Option<(String, String)> = None;
+    let mut move_stop: Option<String> = None;
     set_work_dir(o.work_dir.clone());
     KEEP_FRAMES.store(o.keep_frames, std::sync::atomic::Ordering::Relaxed);
     cleanup_stale(&work_dir());
@@ -1123,6 +1127,14 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let (dw, dh) = (w / d.factor, h / d.factor);
         let n = frames.len();
         let sc = track::scan(&frames, &d, &track::ScanOpts { masks: o.masks.clone(), circle: !equirect, mirror: o.mirrored }, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
+        // the scenes of the clip (cuts, crossfades), in the frame numbers of the user: where to cut when the pole moves
+        let num = |i: usize| frames.get(i).and_then(|f| f.file_stem()).and_then(|s| s.to_str()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(i + 1);
+        if sc.scenes.scenes.len() > 1 {
+            scene_parts = Some((
+                sc.scenes.scenes.iter().skip(1).map(|s| num(s.0).to_string()).collect::<Vec<_>>().join(" and "),
+                sc.scenes.scenes.iter().map(|s| format!("{}..{}", num(s.0), num(s.1))).collect::<Vec<_>>().join(", "),
+            ));
+        }
         for &i in &sc.dropped {
             used[i] = false;
         }
@@ -1322,6 +1334,47 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
                     ));
                 }
             }
+        }
+        // a 360 frame: the same check in degrees (no lens to hold)
+        if let (Model::Equirect(_), Cam::Equirect(_)) = (model, t.cam) {
+            let vis = |v: crate::camera::V3| if crate::camera::dot(v, t.s) >= 0.0 { v } else { crate::camera::scale(v, -1.0) };
+            let n = boot.len().max(1) as f64;
+            let m3 = boot.iter().fold([0.0; 3], |a, v| {
+                let v = vis(*v);
+                [a[0] + v[0], a[1] + v[1], a[2] + v[2]]
+            });
+            let mean = crate::camera::normalize(m3);
+            let spread = (boot.iter().map(|v| crate::camera::angle(vis(*v), mean).powi(2)).sum::<f64>() / n).sqrt().to_degrees();
+            let wins = track::window_poles(&sc.heads, &d, model, track::Hold::default(), &t.q, 3);
+            if wins.len() == 3 {
+                let mut jump: f64 = 0.0;
+                for i in 0..3 {
+                    for j in i + 1..3 {
+                        jump = jump.max(crate::camera::angle(wins[i].2, wins[j].2).to_degrees());
+                    }
+                }
+                let limit = (3.0 * std::f64::consts::SQRT_2 * spread * 3f64.sqrt()).max(0.5);
+                if jump > limit {
+                    lat_checks.move_warning = Some(format!(
+                        "The camera moved or the scene changed: the pole of the three thirds of the frames lies up to {jump:.1}° apart, above {limit:.1}° (3 times the spread of the resampled pole for a third of the pairs)."
+                    ));
+                    lat_checks.window_jump_px = Some(jump);
+                }
+            }
+        }
+        // a moved camera or a new scene: one fit over all the frames gives a pole of none of them
+        if lat_checks.move_warning.is_some() {
+            let parts = match &scene_parts {
+                Some((at, parts)) => format!("The camera moved or the scene changed at frame {at}; run each part separately (--frames): {parts}"),
+                None => {
+                    let nh = sc.heads.len();
+                    let num = |i: usize| frames.get(i.min(frames.len().saturating_sub(1))).and_then(|f| f.file_stem()).and_then(|s| s.to_str()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(i + 1);
+                    format!("The camera moved during the clip; run its parts separately (--frames), for example {}..{}, {}..{}, {}..{}", num(0), num(nh / 3), num(nh / 3 + 1), num(2 * nh / 3), num(2 * nh / 3 + 1), num(nh))
+                }
+            };
+            notes.push(parts.clone());
+            move_stop = Some(parts.trim_end_matches('.').to_string());
+            lat_checks.not_measurable = Some("the camera moved or the scene changed during the clip".into());
         }
         // lens database check, and the fit with the lens held to it when asked for
         let m = metadata.clone().unwrap_or_default();
@@ -1597,7 +1650,11 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     }
     progress("reprojecting: 360 frame and declination layout", 0.7);
     let (ow, oh) = o.size;
-    let (pano, cel) = rayon::join(|| sky::render(&src_img, &src_cam, &sky, ow, oh, false), || sky::render(&src_img, &src_cam, &sky, ow, oh, true));
+    let (mut pano, mut cel) = rayon::join(|| sky::render(&src_img, &src_cam, &sky, ow, oh, false), || sky::render(&src_img, &src_cam, &sky, ow, oh, true));
+    if o.dim_ground {
+        sky::dim_ground(&mut pano, &sky, false);
+        sky::dim_ground(&mut cel, &sky, true);
+    }
     // the input view shows one raw frame: the last used frame, or the middle used frame when the trails are stacked here
     if built {
         let u: Vec<usize> = (0..frames.len()).filter(|&i| used[i]).collect();
@@ -1678,7 +1735,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             fit_bad.push("the pole lies at the edge of the frame and no image circle was found".to_string());
         }
     }
-    let mut no_verdict = vec![];
+    let mut no_verdict: Vec<String> = move_stop.into_iter().collect();
     if !fit_bad.is_empty() {
         no_verdict.push(format!("the fit is not good enough ({})", fit_bad.join("; ")));
         lat_checks.not_measurable = Some(format!("the fit is not good enough ({})", fit_bad.join("; ")));
