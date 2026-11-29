@@ -468,11 +468,14 @@ pub fn lens_from_json(p: &Path) -> Result<Fisheye, String> {
 
 /// True when the per-track pole outweighs the soft gates: every reason is a field under 120 deg, a method spread or a
 /// resampling spread; the per-track pole (40 tracks or more) lies within 0.6 deg of the rotation-fit pole with a scatter
-/// of at most 3 deg; the method spread is at most 5 deg, the resampled sd at most 1.5 deg and the field at least 60 deg.
-pub fn track_pole_releases(why: &[String], tp: Option<&crate::tracks::TrackPoles>, method_spread: f64, sd: f64, field: f64) -> bool {
+/// of at most 3 deg; the method spread is at most 5 deg, the resampled sd at most 1.5 deg and the field at least 60 deg;
+/// and the camera is seen to point up: the edge of the sky with trails was measured all round (`edge_tilt`) with a
+/// cosine amplitude of at most 5 deg. Without that check a tilted camera passes every motion test (holdout v0.2.6:
+/// ASK077, PENTELI and an ALMA fulldome, whose footage agrees with the catalog lens axis, 5 to 16 deg off the site).
+pub fn track_pole_releases(why: &[String], tp: Option<&crate::tracks::TrackPoles>, method_spread: f64, sd: f64, field: f64, edge_tilt: Option<f64>) -> bool {
     let soft = |w: &String| w.starts_with("the field across the frame") || w.starts_with("the lens rules, the centre held") || w.starts_with("the resampled pairs");
     let agrees = tp.is_some_and(|t| t.tracks >= 40 && t.offset_deg <= 0.6 && t.mad_deg <= 3.0);
-    agrees && !why.is_empty() && why.iter().all(soft) && method_spread <= 5.0 && sd <= 1.5 && field.abs() >= 60.0
+    agrees && !why.is_empty() && why.iter().all(soft) && method_spread <= 5.0 && sd <= 1.5 && field.abs() >= 60.0 && edge_tilt.is_some_and(|a| a <= 5.0)
 }
 
 /// One night of a `--batch` run: latitude (None when not measurable), stated ±, why not measurable, and the fit:
@@ -1292,7 +1295,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         // Thresholds from the dev pool audit of v0.2.6 (gated clips against their would-be error).
         let sd = lat_est.as_ref().map_or(f64::INFINITY, |e| e.sd_deg);
         let tp = lat_checks.track_poles.as_ref().filter(|t| t.tracks >= 40);
-        if let (true, Some(t)) = (track_pole_releases(&why, tp, method_spread, sd, field), tp) {
+        if let (true, Some(t)) = (track_pole_releases(&why, tp, method_spread, sd, field, lat_checks.edge_tilt.map(|e| e.0)), tp) {
             lat_checks.released = Some(format!(
                 "the per-track pole ({} tracks) lies {:.2}° from the pole of the rotation fit, with a scatter of {:.2}°. This outweighs: {}",
                 t.tracks,

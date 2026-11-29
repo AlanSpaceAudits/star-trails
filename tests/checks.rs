@@ -266,11 +266,13 @@ fn per_track_pole_outweighs_soft_gates_only() {
     let field = vec!["the field across the frame is 103°, under 120°".to_string()];
     let spread = vec!["the lens rules, the centre held or fitted and the trim choices give latitudes 2.3° apart, over 2°".to_string()];
     let edge = vec!["the pole lies at the edge of the frame".to_string()];
-    assert!(track_pole_releases(&field, Some(&tp(0.05, 0.7)), 0.3, 0.05, 103.0));
-    assert!(track_pole_releases(&spread, Some(&tp(0.12, 1.6)), 2.3, 0.1, 150.0));
-    assert!(!track_pole_releases(&spread, Some(&tp(0.24, 3.67)), 2.3, 0.1, 190.0)); // wide per-track scatter (a tilted fulldome)
-    assert!(!track_pole_releases(&spread, Some(&tp(1.1, 1.8)), 4.6, 0.5, 150.0)); // poles disagree
-    assert!(!track_pole_releases(&spread, Some(&tp(0.1, 1.0)), 13.9, 0.2, 104.0)); // spread too large
-    assert!(!track_pole_releases(&edge, Some(&tp(0.1, 1.0)), 0.3, 0.1, 150.0)); // not a soft gate
-    assert!(!track_pole_releases(&field, None, 0.3, 0.05, 103.0));
+    assert!(track_pole_releases(&field, Some(&tp(0.05, 0.7)), 0.3, 0.05, 103.0, Some(1.2)));
+    assert!(track_pole_releases(&spread, Some(&tp(0.12, 1.6)), 2.3, 0.1, 150.0, Some(2.1)));
+    assert!(!track_pole_releases(&spread, Some(&tp(0.24, 3.67)), 2.3, 0.1, 190.0, Some(2.0))); // wide per-track scatter (a tilted fulldome)
+    assert!(!track_pole_releases(&spread, Some(&tp(1.1, 1.8)), 4.6, 0.5, 150.0, Some(2.0))); // poles disagree
+    assert!(!track_pole_releases(&spread, Some(&tp(0.1, 1.0)), 13.9, 0.2, 104.0, Some(2.0))); // spread too large
+    assert!(!track_pole_releases(&edge, Some(&tp(0.1, 1.0)), 0.3, 0.1, 150.0, Some(2.0))); // not a soft gate
+    assert!(!track_pole_releases(&field, None, 0.3, 0.05, 103.0, Some(2.0)));
+    assert!(!track_pole_releases(&field, Some(&tp(0.05, 0.7)), 0.3, 0.05, 103.0, None)); // up not checked
+    assert!(!track_pole_releases(&field, Some(&tp(0.05, 0.7)), 0.3, 0.05, 103.0, Some(8.7))); // may not point up
 }
