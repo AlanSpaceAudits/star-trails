@@ -74,6 +74,8 @@ pub struct Opts {
     pub interval: Option<f64>,
     /// Flip every frame left to right before anything else.
     pub mirrored: bool,
+    /// Report whether the footage looks mirrored, from the pattern of the bright stars (on by default; changes nothing).
+    pub mirror_check: bool,
     /// Outside sources as independent checks (metadata, OCR, lens database); false: the footage alone.
     pub with_checks: bool,
     pub ocr: bool,
@@ -93,7 +95,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, pole: None, interval: None, mirrored: false, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, pole: None, interval: None, mirrored: false, mirror_check: true, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
     }
 }
 
@@ -122,6 +124,9 @@ pub struct GapTest {
     pub real: Vec<Option<GapResult>>,
     pub fixed: Vec<Option<GapResult>>,
     pub drift: Vec<Option<GapResult>>,
+    /// Set when the control skies of the rotation test do not behave (stars leave a narrow field, too few found):
+    /// the rotation test is then left out of the verdict.
+    pub unusable: Option<String>,
 }
 
 pub struct Analysis {
@@ -196,6 +201,8 @@ pub struct Analysis {
     pub lens_check: Option<LensDbResult>,
     /// Stars identified against the catalogue: mirrored or not, which pole, and a lens from the star directions.
     pub starid: Option<crate::starid::StarId>,
+    /// The mirror check (pattern of the bright stars), when it ran.
+    pub mirror_check: Option<MirrorCheck>,
     /// Both ends of the axis.
     pub two_pole: Option<crate::twopole::TwoPole>,
     /// The horizon found in the footage.
@@ -442,17 +449,63 @@ fn stretch(g: &[u8], w: usize, h: usize) -> (Vec<u8>, RgbImage) {
 
 pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, String> {
     let mut a = analyze_fit(input, o, progress)?;
+    // mirror check: star motion cannot tell a mirrored southern sky from a northern one; the pattern of the bright stars
+    // can. It only reports; the footage stays as given unless the user sets --mirrored.
+    if o.mirror_check && a.track.is_some() {
+        progress("mirror check: pattern of the bright stars", 0.9);
+        let t0 = std::time::Instant::now();
+        let mut mc = MirrorCheck::of(identify(&a, true));
+        mc.flipped_by_user = o.mirrored;
+        mc.seconds = t0.elapsed().as_secs_f64();
+        a.mirror_check = Some(mc);
+    }
     // footage only unless checks are on: the catalogue is not read at all
     if o.with_checks && o.identify {
         progress("check against catalog stars", 0.95);
-        a.starid = identify(&a);
+        a.starid = identify(&a, false);
     }
     progress("done", 1.0);
     Ok(a)
 }
 
+/// Result of the mirror check: the four hypotheses (pole, mirrored) with their matched stars, the decision, and
+/// whether the frames were flipped and the run made again.
+#[derive(Clone, Debug, Serialize)]
+pub struct MirrorCheck {
+    pub ran: bool,
+    pub clear: bool,
+    pub mirrored: bool,
+    pub south: Option<bool>,
+    pub verdict: String,
+    /// (pole, mirrored, matched stars) for each hypothesis.
+    pub scores: Vec<(String, bool, usize)>,
+    pub stars: Vec<String>,
+    /// The frames were flipped because the user set --mirrored (the check never flips).
+    pub flipped_by_user: bool,
+    pub seconds: f64,
+}
+
+impl MirrorCheck {
+    fn of(sid: Option<crate::starid::StarId>) -> MirrorCheck {
+        match sid {
+            Some(s) => MirrorCheck {
+                ran: true,
+                clear: s.clear,
+                mirrored: s.mirrored,
+                south: Some(s.south),
+                verdict: s.verdict.clone(),
+                scores: s.hypotheses.iter().map(|h| (h.pole.to_string(), h.mirrored, h.matched)).collect(),
+                stars: s.matched.iter().take(10).map(|m| m.name.clone()).collect(),
+                flipped_by_user: false,
+                seconds: 0.0,
+            },
+            None => MirrorCheck { ran: true, clear: false, mirrored: false, south: None, verdict: "too few stars to compare with the catalogue".into(), scores: vec![], stars: vec![], flipped_by_user: false, seconds: 0.0 },
+        }
+    }
+}
+
 /// Star identification from the heads and the fit of an analysis.
-pub fn identify(a: &Analysis) -> Option<crate::starid::StarId> {
+pub fn identify(a: &Analysis, decide_only: bool) -> Option<crate::starid::StarId> {
     let (t, d) = (a.track.as_ref()?, a.detect.as_ref()?);
     let f = d.factor;
     let (dw, dh) = (a.w / f, a.h / f);
@@ -497,6 +550,7 @@ pub fn identify(a: &Analysis) -> Option<crate::starid::StarId> {
         south: a.sky.south,
         factor: f as f64,
         epoch: year,
+        decide_only,
     })
 }
 
@@ -846,6 +900,10 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         lat_checks.rule_range = lat_checks.rule_range.map(|(a, b)| if sign < 0.0 { (-b, -a) } else { (a, b) });
         lat_checks.center_held = lat_checks.center_held.map(|v| v * sign);
         lat_checks.center_free = lat_checks.center_free.map(|v| v * sign);
+        for t in lat_checks.trims.iter_mut() {
+            t.1 *= sign;
+        }
+        lat_checks.method_range = lat_checks.method_range.map(|(a, b)| if sign < 0.0 { (-b, -a) } else { (a, b) });
         let mut all: Vec<f64> = vec![e.deg];
         all.extend(lat_checks.rules.iter().map(|r| r.1));
         let spread_rules = lat_checks.rule_range.map_or(0.0, |(a, b)| b - a);
@@ -909,6 +967,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     // turn per frame about the visible pole: the hour angle of the control stars grows by this much per frame
     let vis_pole = sky.pole;
     let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, vis_pole).signum();
+    let equirect_gap = matches!(cam, Cam::Equirect(_));
     let gaps = gap_input.map(|(model, q, dcam, rate, side, step)| {
         progress("rotation test: long frame gaps", 0.6);
         let nfr = frames.len();
@@ -918,10 +977,13 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let radius = 40.0 * side / 2048.0;
         let dsky = Sky::new(&dcam, s, turn, o.lat, o.pole, lim);
         let om = pole_turn(q[q.len() - 1], step as f64);
-        let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius)).collect() };
-        let fixed_h = slope::track_heads(&dcam, &dsky, om, nfr, 0.0);
-        let drift_h = slope::track_heads(&dcam, &dsky, om, nfr, slope::DRIFT);
-        GapTest { gaps: g.clone(), radius_px: radius, real: run(&heads), fixed: run(&fixed_h), drift: run(&drift_h) }
+        let fac = detect.map_or(1, |d| d.factor);
+        let (gw, gh) = (w / fac, h / fac);
+        let fr = (!equirect_gap).then_some((gw as f64, gh as f64));
+        let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius, fr)).collect() };
+        let fixed_h = slope::track_heads_inside(&dcam, &dsky, om, nfr, 0.0, gw, gh);
+        let drift_h = slope::track_heads_inside(&dcam, &dsky, om, nfr, slope::DRIFT, gw, gh);
+        GapTest { gaps: g.clone(), radius_px: radius, real: run(&heads), fixed: run(&fixed_h), drift: run(&drift_h), unusable: None }
     });
     let pole_px = match cam {
         Cam::Fisheye(f) => {
@@ -1062,7 +1124,17 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     if st.real.n == 0 || !st.real.median.is_finite() {
         no_verdict.push("the slope of the real trails could not be measured".to_string());
     }
-    let bad_controls = control_check(&st, gaps.as_ref(), d_side_scale(&detect));
+    let (bad_controls, bad_rotation) = control_check(&st, gaps.as_ref(), d_side_scale(&detect));
+    // each comparison stands on its own controls: failing rotation-test controls drop only the rotation test
+    let gaps = gaps.map(|mut g| {
+        if !bad_rotation.is_empty() {
+            g.unusable = Some(format!("rotation test not usable in this field: {}", bad_rotation.join("; ")));
+        }
+        g
+    });
+    if !bad_rotation.is_empty() {
+        notes.push(format!("Rotation test not usable in this field ({}); the slope test still compares with its controls.", bad_rotation.join("; ")));
+    }
     if !bad_controls.is_empty() {
         no_verdict.push(format!("the control skies did not behave as designed ({})", bad_controls.join("; ")));
     }
@@ -1196,6 +1268,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         metadata,
         lens_check,
         starid: None,
+        mirror_check: None,
         two_pole: Some(two_pole),
         horizon,
     })
@@ -1279,6 +1352,7 @@ impl Analysis {
             "latitude_from_stars": self.lat_est,
             "latitude_given": self.lat_given,
             "mode": self.mode,
+            "mirror_check": self.mirror_check,
             "metadata": self.metadata,
             "lens_check": self.lens_check,
             "trails": self.trails,
@@ -1413,8 +1487,11 @@ fn d_side_scale(d: &Option<Detect>) -> f64 {
 /// What is wrong with the control skies, if anything. By design the fixed sky gives a slope near 0 and a rotation miss
 /// near 0 at every gap; the drifting sky gives a slope near 0.25 and a miss that clearly grows by the longest gap.
 /// `scale`: detection grid over 1024 px (pixel limits grow with it).
-pub fn control_check(st: &SlopeTest, gaps: Option<&GapTest>, scale: f64) -> Vec<String> {
+/// Controls that do not behave as designed: (slope-test reasons, rotation-test reasons). The slope controls gate the
+/// verdict; the rotation-test controls only decide whether the rotation test is used.
+pub fn control_check(st: &SlopeTest, gaps: Option<&GapTest>, scale: f64) -> (Vec<String>, Vec<String>) {
     let mut why = vec![];
+    let mut rot = vec![];
     if st.fixed.n < 1000 || !(st.fixed.median <= 0.02) {
         why.push(format!("fixed-sky slope {:.4} from {} pixels, expected near 0", st.fixed.median, sep(st.fixed.n)));
     }
@@ -1425,18 +1502,18 @@ pub fn control_check(st: &SlopeTest, gaps: Option<&GapTest>, scale: f64) -> Vec<
     if let Some(g) = gaps {
         let fixed_ok = g.fixed.first().is_some_and(|r| r.as_ref().is_some_and(|r| r.matched >= 0.5)) && g.fixed.iter().all(|r| r.as_ref().is_some_and(|r| r.median_px < 0.05 * scale));
         if !fixed_ok {
-            why.push("the fixed sky's rotation test is not near 0 or keeps too few stars".to_string());
+            rot.push("the fixed sky's rotation test is not near 0 or keeps too few stars".to_string());
         }
         match g.drift.last().and_then(|r| r.as_ref()) {
             Some(r) if r.median_px >= 2.0 * scale && r.matched >= 0.2 => {}
-            Some(r) => why.push(format!(
+            Some(r) => rot.push(format!(
                 "the drifting sky misses by {:.2} px at {} frames with {:.0} % found, expected a clear miss",
                 r.median_px,
                 g.gaps.last().copied().unwrap_or(0),
                 r.matched * 100.0
             )),
-            None => why.push("the drifting sky's rotation test has too few pairs".to_string()),
+            None => rot.push("the drifting sky's rotation test has too few pairs (its stars leave the field)".to_string()),
         }
     }
-    why
+    (why, rot)
 }
