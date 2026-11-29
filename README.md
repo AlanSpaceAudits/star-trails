@@ -137,6 +137,24 @@ When the time between frames is known, `--interval SECONDS` holds the turn per f
 
 A video is unpacked to the system temporary folder. On some Linux systems that folder is in memory; for a long clip set `TMPDIR` to a folder on disk.
 
+### When the latitude can be measured
+
+Latitude = 90° − (angle of the pole from the lens axis) needs a camera that points straight up.
+The results say "Latitude: not measurable from this framing (the camera does not point straight up)" and give the reason when:
+
+- the lens rule is rectilinear or Brown (a normal lens cannot reach the horizon), or the field across the frame is under 120°,
+- the pole lies at the edge of the frame,
+- the lens rules, or the fits with the centre held and fitted, give latitudes more than 3° apart.
+
+A camera aimed at the pole gives the direction of the pole, but not its height above the horizon, unless the horizon is in view.
+The pole angle from the lens axis is still shown, and the camera-up latitude is kept under Details.
+
+### Mirrored footage
+
+The motion alone cannot show a mirror: a mirrored southern sky turns like a northern one.
+When a typed latitude and the sense of rotation point to different hemispheres, the results say "the footage may be mirrored, or the latitude sign is wrong".
+Use `--mirrored` (or the checkbox) to flip the frames.
+
 ### How firmly the footage fixes the latitude
 
 The ± of the latitude covers only the resampling of the star pairs. Two more checks are shown:
@@ -144,7 +162,7 @@ The ± of the latitude covers only the resampling of the star pairs. Two more ch
 - the latitudes of all lens rules whose median miss is within 10 % of the best,
 - the latitude with the lens centre held on the image circle and with it fitted from the stars.
 
-When either range is wider than 1°, the results say in amber: "The footage does not pin the lens down; the latitude range is A to B."
+When either range is wider than 1° (and not over 3°), the results say in amber: "The footage does not pin the lens down; the latitude range is A to B."
 All latitudes assume the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees.
 
 ## Download and run
@@ -216,8 +234,9 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR
 | `--lat` | Latitude of the camera in degrees, south negative. Blank: measured from the stars. Given: sets the zenith (fisheye) and is shown next to the latitude from the stars. |
 | `--out` | Output folder. Default: `star_trails_out` next to the input. |
 | `--size` | Size of the 360 frame and the declination layout. Default `3200x1600`. |
-| `--step` | Frame gap of the head pairs. Default 5. |
-| `--lens` | Fisheye lens model. Default `auto`: all four models are fitted and the lowest median miss is used. |
+| `--step` | Frame gap of the head pairs. Default: the largest gap up to 5 with gap x (median star motion per frame) under half the pair distance. |
+| `--lens` | Lens rule: `equidistant`, `equisolid`, `stereographic`, `orthographic`, `rectilinear`, `polynomial` or `brown`. Default `auto` (see Camera models). |
+| `--mirrored` | The footage is mirrored left to right (some all-sky cameras save the sky as seen from below). Every frame is flipped first. |
 | `--dec-top` | Declination at the top of the layouts. Default: the top of the covered sky, rounded up to 10 deg. |
 | `--fov`, `--center` | Photo mode, fisheye: field across the shorter side of the frame, and the lens centre in pixels. |
 | `--credit` | Footage credit printed in the report. |
@@ -245,14 +264,21 @@ The command prints the results page (in colour in a terminal) and writes:
 
 All directions are unit vectors in the camera frame.
 
-Fisheye, centre (cx, cy), scale k in pixels. The distance r from the centre depends on the angle theta from the lens axis:
+Any lens with a centre (cx, cy) and a scale k in pixels. The distance r from the centre depends on the angle θ from the lens axis:
 
-| Model | r(theta) | theta(r) |
-|---|---|---|
-| equidistant | k theta | r / k |
-| equisolid | 2k sin(theta/2) | 2 asin(r / 2k) |
-| stereographic | 2k tan(theta/2) | 2 atan(r / 2k) |
-| orthographic | k sin(theta), theta up to 90 deg | asin(r / k) |
+| Rule | r(θ) | θ(r) | How θ(r) is solved | Lens parameters |
+|---|---|---|---|---|
+| equidistant | kθ | r / k | closed form | 3 |
+| equisolid | 2k sin(θ/2) | 2 asin(r / 2k) | closed form | 3 |
+| stereographic | 2k tan(θ/2) | 2 atan(r / 2k) | closed form | 3 |
+| orthographic | k sin θ, θ up to 90° | asin(r / k) | closed form | 3 |
+| rectilinear (normal lens) | k tan θ, θ below 90° | atan(r / k) | closed form | 3 |
+| polynomial (Kannala-Brandt) | k(θ + k1 θ³ + k2 θ⁵) | θ + k1 θ³ + k2 θ⁵ = r / k | Newton iteration | 5 |
+| Brown (normal lens with radial distortion) | k u(1 + p1 u² + p2 u⁴), u = tan θ | u(1 + p1 u² + p2 u⁴) = r / k, θ = atan u | Newton iteration | 5 |
+
+The lens parameters are cx, cy, k and the extras (k1, k2 or p1, p2), all fitted from the stars.
+With `--lens auto` every rule is fitted and the lowest median miss wins, but each extra lens parameter has to lower the miss by 5 % to count.
+The fit starts at the image circle when one is found, else at the frame centre with the frame edge at 90°, and on a wide frame also at fields of 60, 90 and 120°.
 
 ```
 r     = hypot(x - cx, y - cy),   phi = atan2(y - cy, x - cx)
