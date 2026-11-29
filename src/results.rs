@@ -593,10 +593,13 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             blocks: vec![
                 Block::Table(head, vec![row("footage", Src::Measured, &gt.real), row("fixed sky", Src::Fixed, &gt.fixed), row("drifting sky", Src::Drift, &gt.drift)], None),
                 Block::Sentence(vec![t(format!(
-                    "Miss: the median distance between the predicted and the found position ({px_unit}). Found: the share of stars with a star within {} px of the prediction.",
+                    "Miss: the median distance between the predicted and the found position ({px_unit}). Found: the share of stars with a star within {} px of the prediction. The control stars are those whose whole track stays inside the frame.",
                     num(gt.radius_px, 0)
                 ))]),
-            ],
+            ]
+            .into_iter()
+            .chain(gt.unusable.as_ref().map(|u| Block::Sentence(vec![d(format!("Note: {u}. The verdict rests on the slope test."))])))
+            .collect(),
             details: vec![Block::Table(
                 vec!["".into(), "gap".into(), "pairs".into(), "p75".into()],
                 [("footage", Src::Measured, &gt.real), ("fixed sky", Src::Fixed, &gt.fixed), ("drifting sky", Src::Drift, &gt.drift)]
@@ -762,7 +765,7 @@ pub fn verdict(a: &Analysis) -> Spans {
     } else if let Some(wn) = &a.lat.warning {
         o.extend([t(" "), d(wn.clone())]);
     }
-    if let Some(gt) = &a.gaps {
+    if let Some(gt) = a.gaps.as_ref().filter(|g| g.unusable.is_none()) {
         if let (Some(gap), Some(Some(rr)), Some(Some(dd))) = (gt.gaps.last(), gt.real.last(), gt.drift.last()) {
             o.extend([t(format!(" Over {gap} frames one rotation misses by ")), m(format!("{} px", num(rr.median_px, 2))), t("; the drifting sky misses by "), (format!("{} px", num(dd.median_px, 2)), Src::Drift), t(".")]);
         }

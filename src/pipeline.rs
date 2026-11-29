@@ -122,6 +122,9 @@ pub struct GapTest {
     pub real: Vec<Option<GapResult>>,
     pub fixed: Vec<Option<GapResult>>,
     pub drift: Vec<Option<GapResult>>,
+    /// Set when the control skies of the rotation test do not behave (stars leave a narrow field, too few found):
+    /// the rotation test is then left out of the verdict.
+    pub unusable: Option<String>,
 }
 
 pub struct Analysis {
@@ -919,9 +922,11 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let dsky = Sky::new(&dcam, s, turn, o.lat, o.pole, lim);
         let om = pole_turn(q[q.len() - 1], step as f64);
         let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius)).collect() };
-        let fixed_h = slope::track_heads(&dcam, &dsky, om, nfr, 0.0);
-        let drift_h = slope::track_heads(&dcam, &dsky, om, nfr, slope::DRIFT);
-        GapTest { gaps: g.clone(), radius_px: radius, real: run(&heads), fixed: run(&fixed_h), drift: run(&drift_h) }
+        let fac = detect.map_or(1, |d| d.factor);
+        let (gw, gh) = (w / fac, h / fac);
+        let fixed_h = slope::track_heads_inside(&dcam, &dsky, om, nfr, 0.0, gw, gh);
+        let drift_h = slope::track_heads_inside(&dcam, &dsky, om, nfr, slope::DRIFT, gw, gh);
+        GapTest { gaps: g.clone(), radius_px: radius, real: run(&heads), fixed: run(&fixed_h), drift: run(&drift_h), unusable: None }
     });
     let pole_px = match cam {
         Cam::Fisheye(f) => {
@@ -1061,7 +1066,17 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     if st.real.n == 0 || !st.real.median.is_finite() {
         no_verdict.push("the slope of the real trails could not be measured".to_string());
     }
-    let bad_controls = control_check(&st, gaps.as_ref(), d_side_scale(&detect));
+    let (bad_controls, bad_rotation) = control_check(&st, gaps.as_ref(), d_side_scale(&detect));
+    // each comparison stands on its own controls: failing rotation-test controls drop only the rotation test
+    let gaps = gaps.map(|mut g| {
+        if !bad_rotation.is_empty() {
+            g.unusable = Some(format!("rotation test not usable in this field: {}", bad_rotation.join("; ")));
+        }
+        g
+    });
+    if !bad_rotation.is_empty() {
+        notes.push(format!("Rotation test not usable in this field ({}); the slope test still compares with its controls.", bad_rotation.join("; ")));
+    }
     if !bad_controls.is_empty() {
         no_verdict.push(format!("the control skies did not behave as designed ({})", bad_controls.join("; ")));
     }
@@ -1412,8 +1427,11 @@ fn d_side_scale(d: &Option<Detect>) -> f64 {
 /// What is wrong with the control skies, if anything. By design the fixed sky gives a slope near 0 and a rotation miss
 /// near 0 at every gap; the drifting sky gives a slope near 0.25 and a miss that clearly grows by the longest gap.
 /// `scale`: detection grid over 1024 px (pixel limits grow with it).
-pub fn control_check(st: &SlopeTest, gaps: Option<&GapTest>, scale: f64) -> Vec<String> {
+/// Controls that do not behave as designed: (slope-test reasons, rotation-test reasons). The slope controls gate the
+/// verdict; the rotation-test controls only decide whether the rotation test is used.
+pub fn control_check(st: &SlopeTest, gaps: Option<&GapTest>, scale: f64) -> (Vec<String>, Vec<String>) {
     let mut why = vec![];
+    let mut rot = vec![];
     if st.fixed.n < 1000 || !(st.fixed.median <= 0.02) {
         why.push(format!("fixed-sky slope {:.4} from {} pixels, expected near 0", st.fixed.median, sep(st.fixed.n)));
     }
@@ -1424,18 +1442,18 @@ pub fn control_check(st: &SlopeTest, gaps: Option<&GapTest>, scale: f64) -> Vec<
     if let Some(g) = gaps {
         let fixed_ok = g.fixed.first().is_some_and(|r| r.as_ref().is_some_and(|r| r.matched >= 0.5)) && g.fixed.iter().all(|r| r.as_ref().is_some_and(|r| r.median_px < 0.05 * scale));
         if !fixed_ok {
-            why.push("the fixed sky's rotation test is not near 0 or keeps too few stars".to_string());
+            rot.push("the fixed sky's rotation test is not near 0 or keeps too few stars".to_string());
         }
         match g.drift.last().and_then(|r| r.as_ref()) {
             Some(r) if r.median_px >= 2.0 * scale && r.matched >= 0.2 => {}
-            Some(r) => why.push(format!(
+            Some(r) => rot.push(format!(
                 "the drifting sky misses by {:.2} px at {} frames with {:.0} % found, expected a clear miss",
                 r.median_px,
                 g.gaps.last().copied().unwrap_or(0),
                 r.matched * 100.0
             )),
-            None => why.push("the drifting sky's rotation test has too few pairs".to_string()),
+            None => rot.push("the drifting sky's rotation test has too few pairs (its stars leave the field)".to_string()),
         }
     }
-    why
+    (why, rot)
 }

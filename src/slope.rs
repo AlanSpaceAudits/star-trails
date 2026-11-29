@@ -152,10 +152,15 @@ impl NpRng {
 /// Synthetic tracks (fit_tests.tracks): hour angle turns at `om` rad per frame for `nfr` frames;
 /// declination moves away from the celestial equator by drift x |hour angle|. Returns per star: (h, dec deg, visible).
 pub fn tracks(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> Vec<Vec<(f64, f64, bool)>> {
+    tracks_n(cam, sky, om, nfr, drift, NSTAR)
+}
+
+/// As `tracks`, with `n` stars (the first NSTAR are those of `tracks`).
+pub fn tracks_n(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64, n: usize) -> Vec<Vec<(f64, f64, bool)>> {
     let mut rng = NpRng::new(SEED);
-    let h0: Vec<f64> = (0..NSTAR).map(|_| rng.uniform(-PI, PI)).collect();
-    let d0: Vec<f64> = (0..NSTAR).map(|_| rng.uniform(-1.0, 55f64.to_radians().sin()).asin().to_degrees()).collect();
-    (0..NSTAR)
+    let h0: Vec<f64> = (0..n).map(|_| rng.uniform(-PI, PI)).collect();
+    let d0: Vec<f64> = (0..n).map(|_| rng.uniform(-1.0, 55f64.to_radians().sin()).asin().to_degrees()).collect();
+    (0..n)
         .map(|i| {
             (0..nfr)
                 .map(|t| {
@@ -198,6 +203,20 @@ pub fn synth_layout(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64, m: us
 }
 
 /// Heads of the synthetic tracks, frame by frame, in the pixels of `cam`.
+/// Control heads for the rotation test: only stars whose whole track stays in the covered sky and inside the frame
+/// (w x h), so a star that leaves a narrow field does not count as a miss; 4,000 stars are tried.
+pub fn track_heads_inside(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64, w: usize, h: usize) -> Vec<Vec<(f64, f64)>> {
+    let tr: Vec<Vec<(f64, f64)>> = tracks_n(cam, sky, om, nfr, drift, 4000)
+        .iter()
+        .filter(|s| s.iter().all(|p| p.2))
+        .filter_map(|s| {
+            let px: Vec<(f64, f64)> = s.iter().filter_map(|p| cam.pix(sky.cel_v(p.0, p.1.to_radians()), std::f64::consts::PI)).collect();
+            (px.len() == s.len() && px.iter().all(|q| q.0 >= 0.0 && q.1 >= 0.0 && q.0 < w as f64 && q.1 < h as f64)).then_some(px)
+        })
+        .collect();
+    (0..nfr).map(|t| tr.iter().map(|s| s[t]).collect()).collect()
+}
+
 pub fn track_heads(cam: &Cam, sky: &Sky, om: f64, nfr: usize, drift: f64) -> Vec<Vec<(f64, f64)>> {
     let tr = tracks(cam, sky, om, nfr, drift);
     (0..nfr)
