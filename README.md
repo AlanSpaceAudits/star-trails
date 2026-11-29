@@ -605,6 +605,10 @@ v     = (sin theta cos phi, sin theta sin phi, cos theta)
    Frames larger than 1536 px are first averaged in blocks of 2 x 2 (or more) to a grid of at most 2048 px.
    On a 1024 px grid: threshold 18 of 255, blobs of 3 to 200 px, pairs closer than 25 px.
    On a 2048 px grid: threshold 14, blobs of 8 to 800 px, pairs closer than 50 px.
+   Stars that move little against their own size leave weak differences between neighbouring frames.
+   When the differences find fewer than a quarter of the star dots of the used frames, each frame is compared with the frame 2, 4 or 8 before it,
+   as long as that finds more heads (footage that builds up its own trails is left as it is). The results note the gap used.
+   With fewer than 20 star pairs the fit stops and says so: the stars are too few, too faint or move too little in the footage.
    Frames left out: a change in mean brightness against the frame before of more than 8 median deviations (at least 2 gray levels),
    a mean more than 6 median deviations (at least 20 gray levels) above the clip's median, or more than 20 % of the pixels saturated.
    For footage that does not build up trails also: fewer than half the star dots of the clearest frames (star dots: blobs of 2 to 40 px

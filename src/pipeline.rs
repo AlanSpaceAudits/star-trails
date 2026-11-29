@@ -671,6 +671,9 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         split_src = Some((pr.clone(), model, t.q.clone()));
         gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side, d.step));
         masked_heads = sc.masked_heads;
+        if sc.diff_gap > 1 {
+            notes.push(format!("Heads: the stars move little against their own size, so each frame is compared with the frame {} before it.", sc.diff_gap));
+        }
         // caption regions for OCR: groups of fixed-spot cells, padded, in frame pixels
         {
             let cells: std::collections::HashSet<(i64, i64)> = sc.static_cells.iter().copied().collect();

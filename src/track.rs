@@ -126,6 +126,8 @@ pub struct Scan {
     /// Share of star-pixel changes between frames that are a star leaving a pixel (near 0 when trails build up).
     pub leave_share: f64,
     pub last_used: usize,
+    /// Frame gap of the differences that gave the heads (1 unless the stars move little against their size).
+    pub diff_gap: usize,
     /// Cells (detection grid, side `cell`) where heads kept appearing: captions, lights.
     pub static_cells: Vec<(i64, i64)>,
     pub cell: f64,
@@ -391,44 +393,65 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
     let masks: Vec<[f64; 4]> = o.masks.iter().map(|m| m.map(|v| v / d.factor as f64)).collect();
     let in_mask = |p: &(f64, f64)| masks.iter().any(|m| p.0 >= m[0] && p.0 < m[0] + m[2] && p.1 >= m[1] && p.1 < m[1] + m[3]);
     let outside = |p: &(f64, f64)| circle.is_some_and(|c| (p.0 - c.cx).hypot(p.1 - c.cy) >= 0.95 * c.r);
-    let mut heads_all: Vec<Vec<(f64, f64)>> = vec![];
-    let mut stack = vec![0u8; w * h];
-    let mut last_used = 0;
-    let (mut masked, mut out_c) = (0, 0);
-    let mut prev: Option<(usize, Vec<u8>)> = None;
-    let mut i = 0;
-    while i < frames.len() {
-        let j = (i + batch).min(frames.len());
-        let g: Vec<(usize, Vec<u8>)> = (i..j).into_par_iter().map(|k| load(&frames[k]).map(|f| (k, f.2))).collect::<Result<_, _>>()?;
-        let hp: Vec<Option<Vec<u8>>> = g.par_iter().map(|(k, f)| used[*k].then(|| highpass(f, w, h, r))).collect();
-        for (gk, hk) in g.iter().zip(&hp) {
-            if let Some(hk) = hk {
-                stack.par_iter_mut().zip(hk.par_iter()).for_each(|(s, v)| *s = (*s).max(*v));
-                last_used = gk.0;
+    // heads of frame k + 1: the positive difference of frames k + 1 - g and k + 1 (entries before g - 1 stay empty)
+    let pass = |g: usize| -> Result<(Vec<Vec<(f64, f64)>>, Vec<u8>, usize, usize, usize), String> {
+        let mut heads_all: Vec<Vec<(f64, f64)>> = vec![vec![]; g - 1];
+        let mut stack = vec![0u8; w * h];
+        let mut last_used = 0;
+        let (mut masked, mut out_c) = (0, 0);
+        let mut prev: Vec<(usize, Vec<u8>)> = vec![];
+        let mut i = 0;
+        while i < frames.len() {
+            let j = (i + batch).min(frames.len());
+            let g2: Vec<(usize, Vec<u8>)> = (i..j).into_par_iter().map(|k| load(&frames[k]).map(|f| (k, f.2))).collect::<Result<_, _>>()?;
+            let hp: Vec<Option<Vec<u8>>> = g2.par_iter().map(|(k, f)| used[*k].then(|| highpass(f, w, h, r))).collect();
+            for (gk, hk) in g2.iter().zip(&hp) {
+                if let Some(hk) = hk {
+                    stack.par_iter_mut().zip(hk.par_iter()).for_each(|(s, v)| *s = (*s).max(*v));
+                    last_used = gk.0;
+                }
             }
+            let mut all = std::mem::take(&mut prev);
+            all.extend(g2);
+            let hs: Vec<Vec<(f64, f64)>> = all
+                .par_windows(g + 1)
+                .map(|p| if used[p[0].0] && used[p[g].0] { heads(&p[0].1, &p[g].1, w, h, d) } else { vec![] })
+                .collect();
+            for mut v in hs {
+                let n0 = v.len();
+                v.retain(|p| !in_mask(p));
+                masked += n0 - v.len();
+                let n1 = v.len();
+                v.retain(|p| !outside(p));
+                out_c += n1 - v.len();
+                heads_all.push(v);
+            }
+            let keep = all.len().min(g);
+            prev = all.split_off(all.len() - keep);
+            i = j;
+            progress(0.35 + 0.65 * i as f32 / frames.len() as f32);
         }
-        let mut all = vec![];
-        if let Some(p) = prev.take() {
-            all.push(p);
+        Ok((heads_all, stack, last_used, masked, out_c))
+    };
+    // stars that move little against their own size leave weak differences between neighbouring frames: while the
+    // differences find under a quarter of the star dots, the frame gap doubles (up to 8)
+    let used_n = used.iter().filter(|u| **u).count().max(1) as f64;
+    let dots = st.iter().zip(&used).filter(|(_, u)| **u).map(|(s, _)| s.stars).sum::<f64>() / used_n;
+    let mut gap = 1;
+    let mut best = pass(1)?;
+    loop {
+        let per = best.0.iter().map(|v| v.len()).sum::<usize>() as f64 / used_n;
+        if builds_up || dots < 5.0 || per >= 0.25 * dots || gap >= 8 {
+            break;
         }
-        all.extend(g);
-        let hs: Vec<Vec<(f64, f64)>> = all
-            .par_windows(2)
-            .map(|p| if used[p[0].0] && used[p[1].0] { heads(&p[0].1, &p[1].1, w, h, d) } else { vec![] })
-            .collect();
-        for mut v in hs {
-            let n0 = v.len();
-            v.retain(|p| !in_mask(p));
-            masked += n0 - v.len();
-            let n1 = v.len();
-            v.retain(|p| !outside(p));
-            out_c += n1 - v.len();
-            heads_all.push(v);
+        let next = pass(gap * 2)?;
+        if next.0.iter().map(|v| v.len()).sum::<usize>() as f64 / used_n <= per {
+            break;
         }
-        prev = all.pop();
-        i = j;
-        progress(0.35 + 0.65 * i as f32 / frames.len() as f32);
+        gap *= 2;
+        best = next;
     }
+    let (mut heads_all, stack, last_used, masked, out_c) = best;
     // a spot that shows a head in more than 30 % of the differences is not a moving star
     let cell = (4.0 * d.side / 1024.0).max(4.0);
     let mut count: std::collections::HashMap<(i64, i64), usize> = Default::default();
@@ -471,6 +494,7 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         last_used,
         static_cells,
         cell,
+        diff_gap: gap,
     })
 }
 
@@ -676,7 +700,7 @@ fn sane(m: Model, x: &[f64], p: &[[f64; 4]]) -> bool {
 
 pub fn fit_held(p: &[[f64; 4]], m: Model, hold: Hold, starts: &[Vec<f64>]) -> Result<TrackFit, String> {
     if p.len() < 20 {
-        return Err(format!("only {} head pairs were found; the fit needs at least 20", p.len()));
+        return Err(format!("only {} star pairs were found; the fit needs at least 20 (the stars are too few, too faint or move too little in this footage)", p.len()));
     }
     let n = starts[0].len();
     let free = hold.free(m, n);
@@ -821,6 +845,9 @@ pub struct LensFit {
 /// the lowest median miss with each extra lens parameter asked to lower it by 5 %. Returns the fits and the pick.
 pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle: Option<(f64, f64, f64)>, hold: Hold) -> Result<(Vec<LensFit>, usize), String> {
     let eqd_r = fit_circle(p, w, h, Model::Fisheye(Lens::Equidistant), circle, hold);
+    if p.len() < 20 {
+        return Err(eqd_r.err().unwrap_or_default());
+    }
     let half = circle.map_or(w.min(h) as f64 / 2.0, |c| c.2);
     let models: Vec<Lens> = match only {
         None => Lens::ALL.to_vec(),
@@ -973,6 +1000,13 @@ pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn too_few_pairs_say_why() {
+        let p: Vec<[f64; 4]> = (0..10).map(|i| [100.0 + i as f64, 100.0, 101.0 + i as f64, 100.0]).collect();
+        let e = fit_lenses(&p, 460, 258, None, None, Hold::default()).unwrap_err();
+        assert!(e.starts_with("only 10 star pairs were found"), "{e}");
+    }
 
     #[test]
     fn pairs_need_smooth_motion() {

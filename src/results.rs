@@ -503,7 +503,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             lr[0].0 = "If the camera pointed straight up".into();
             details.push(Block::Rows(lr));
         } else if let Some(why) = &nm {
-            if why.starts_with("the fit is not good enough") {
+            if why.starts_with("the fit is not good enough") || why.starts_with("the lens rules") {
                 blocks.push(Block::Sentence(vec![d(format!("Latitude: not measurable: {why}."))]));
             } else {
                 blocks.push(Block::Sentence(vec![d("Latitude: not measurable from this framing (the camera does not point straight up).")]));
