@@ -326,7 +326,7 @@ fn is_equirect(w: usize, h: usize) -> bool {
     (w as f64 / h as f64 - 2.0).abs() < 0.02
 }
 
-pub struct TempDir(PathBuf);
+pub struct TempDir(pub PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod app;
+mod mount_ui;
 mod play_ui;
 
 use star_trails::camera::Lens;
@@ -41,7 +42,18 @@ Usage:
   as separate checks next to the footage result.
   --identify: with --with-checks, check against catalog stars (mirrored or not, which pole, a lens from the star
               directions) in its own section.
-  --video: also write playback videos of the three views with the circles (needs ffmpeg).";
+  --video: also write playback videos of the three views with the circles (needs ffmpeg).
+  --software-mount: also turn every frame back about the fitted pole (a software equatorial mount): NAME_mount_view.mp4,
+              NAME_mount_side_by_side.mp4, the stacks before and after, and the turn per frame that freezes the stars.
+  --from-mount: the footage comes from a tracking (equatorial) mount: the camera rotation of each frame is measured from
+              the ground and undone (NAME_fixed_view.mp4), then the fixed view is analysed. --lens (default rectilinear)
+              and --fov (across the shorter side; blank: fitted) give the lens, --interval the sidereal check,
+              --ground X,Y,W,H (repeatable) where the ground is, --mount-width N the width the video is read at (1280).
+
+  star-trails shots VIDEO --out DIR [--width 960] [--min-frames 60] [--fps 29.97] [--lens L] [--fov DEG] [--no-video]
+              cuts a compilation into shots, says how the camera moved in each, and converts the tracked ones.
+  star-trails mount-test OUTDIR [--no-video]
+              synthetic footage (rectilinear and equisolid, 35 N and 30 S) through both conversions.";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
     let (a, b) = s.split_once(sep).ok_or(format!("{what}: expected two numbers separated by '{sep}'"))?;
@@ -54,11 +66,15 @@ pub fn default_out(input: &Path) -> PathBuf {
 }
 
 fn cli(a: &[String]) -> Result<(), String> {
+    if let Some(r) = star_trails::mount::cli(a) {
+        return r;
+    }
     match a[0].as_str() {
         "analyze" => {
             let mut o = Opts::default();
             let (mut input, mut out, mut details, mut video) = (None, None, false, false);
             let mut footage_only_given = false;
+            let (mut soft_mount, mut from_mount, mut ground, mut mount_width) = (false, false, vec![], 1280usize);
             let mut it = a[1..].iter();
             while let Some(x) = it.next() {
                 if x == "--details" {
@@ -67,6 +83,10 @@ fn cli(a: &[String]) -> Result<(), String> {
                     o.identify = true;
                 } else if x == "--video" {
                     video = true;
+                } else if x == "--software-mount" {
+                    soft_mount = true;
+                } else if x == "--from-mount" {
+                    from_mount = true;
                 } else if x == "--mirrored" {
                     o.mirrored = true;
                 } else if x == "--with-checks" {
@@ -104,6 +124,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                         "dec-top" => o.dec_top = Some(num(&v)?),
                         "height" => o.height = Some(num(&v)?).filter(|x| *x >= 0.0).map(Some).ok_or("--height: metres, 0 or more")?,
                         "mask" => o.masks.extend(star_trails::pipeline::parse_masks(&v)?),
+                        "ground" => ground.extend(star_trails::pipeline::parse_masks(&v)?),
+                        "mount-width" => mount_width = v.trim().parse::<usize>().ok().filter(|x| *x >= 64).ok_or("--mount-width: a whole number from 64")?,
                         "frames" => o.frames = star_trails::pipeline::parse_range(&v)?,
                         "lensfun" => o.lensfun = Some(PathBuf::from(v)),
                         "allsky-table" => o.allsky_csv = Some(PathBuf::from(v)),
@@ -133,7 +155,20 @@ fn cli(a: &[String]) -> Result<(), String> {
             o.validate()?;
             let out = out.unwrap_or_else(|| default_out(&input));
             let t0 = std::time::Instant::now();
-            let r = analyze(&input, &o, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))?;
+            let prog = |m: &str, f: f32| eprintln!("[{:3.0}%] {m}", f * 100.0);
+            let r = if from_mount {
+                let mo = star_trails::mount::MountOpts { lens: o.lens.unwrap_or(Lens::Rectilinear), fov: o.fov, interval: o.interval, ground, max_width: mount_width, mirror: o.mirrored, frames: o.frames, videos: true };
+                let fm = star_trails::mount::from_mount(&input, &o, &mo, &prog)?;
+                println!("{}", fm.fit.lines().join("\n"));
+                println!("{}\n", fm.compare_lines().join("\n"));
+                let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+                for p in fm.write(&out, stem, &prog, true)? {
+                    println!("wrote {}", p.display());
+                }
+                fm.analysis.map_err(|e| format!("analysis of the fixed view: {e}"))?
+            } else {
+                analyze(&input, &o, &prog)?
+            };
             use std::io::IsTerminal;
             print!("{}", star_trails::results::text(&r, std::io::stdout().is_terminal(), details));
             if let Some(w) = r.starid.as_ref().and_then(|sid| star_trails::starid::mirror_warning(&r, sid)) {
@@ -144,6 +179,13 @@ fn cli(a: &[String]) -> Result<(), String> {
             }
             if video {
                 for p in star_trails::playback::write_videos(&r, &out, 25.0, &|m, f| eprintln!("[{:3.0}%] {m}", f * 100.0))? {
+                    println!("wrote {}", p.display());
+                }
+            }
+            if soft_mount {
+                let sm = star_trails::mount::software_mount(&r, &prog)?;
+                println!("{}", sm.lines().join("\n"));
+                for p in sm.write(&out, &r.stem, true, &prog)? {
                     println!("wrote {}", p.display());
                 }
             }
