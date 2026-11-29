@@ -134,7 +134,7 @@ impl SphereTab {
                 p.add(egui::Shape::line(pts.into_iter().map(at).collect(), egui::Stroke::new(wd, c)));
             }
             // the two ends of the axis
-            for (v, name) in [(a.sky.pole, end_name(a.sky.south.filter(|_| a.no_verdict.is_empty()), true)), (star_trails::camera::scale(a.sky.pole, -1.0), end_name(a.sky.south.filter(|_| a.no_verdict.is_empty()), false))] {
+            for (v, name) in [(a.sky.pole, end_name(a.no_verdict.is_empty(), a.sky.south, true)), (star_trails::camera::scale(a.sky.pole, -1.0), end_name(a.no_verdict.is_empty(), a.sky.south, false))] {
                 if let Some((x, y, front)) = sphere::project(&a.sky, &self.look, w, h, v) {
                     if front {
                         let q = at((x, y));
@@ -158,10 +158,26 @@ impl SphereTab {
     }
 }
 
-fn end_name(south: Option<bool>, visible: bool) -> &'static str {
+fn end_name(established: bool, south: Option<bool>, visible: bool) -> &'static str {
+    if !established {
+        return "fitted axis (pole not established)";
+    }
     match (south, visible) {
         (Some(true), true) | (Some(false), false) => "south celestial pole",
         (Some(false), true) | (Some(true), false) => "north celestial pole",
         _ => "celestial pole",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn no_verdict_names_no_pole() {
+        for south in [None, Some(false), Some(true)] {
+            for visible in [false, true] {
+                assert!(!super::end_name(false, south, visible).contains("celestial"));
+            }
+        }
+        assert_eq!(super::end_name(true, Some(true), true), "south celestial pole");
     }
 }

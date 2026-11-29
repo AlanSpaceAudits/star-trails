@@ -639,6 +639,7 @@ pub fn section(a: &Analysis) -> Option<Section> {
         ]));
     } else {
         let pole = match a.sky.south {
+            _ if !a.no_verdict.is_empty() => "fitted axis (pole not established)",
             Some(true) => "south pole",
             Some(false) => "north pole",
             None => "visible pole",

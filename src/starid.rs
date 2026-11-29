@@ -1534,12 +1534,13 @@ pub fn mirror_warning(a: &crate::pipeline::Analysis, sid: &StarId) -> Option<Str
 pub fn comparison(a: &crate::pipeline::Analysis, sid: &StarId) -> Vec<[String; 4]> {
     let mut rows = vec![];
     let pole_f = match a.sky.south {
+        _ if !a.no_verdict.is_empty() => "not established",
         Some(true) => "south",
         Some(false) => "north",
         None => "not known",
     };
     let pole_s = if sid.south { "south" } else { "north" };
-    rows.push(["Pole in view".into(), format!("{pole_f} (sense of rotation)"), pole_s.into(), if pole_f == pole_s { "same".into() } else { "differs".into() }]);
+    rows.push(["Pole in view".into(), if a.no_verdict.is_empty() { format!("{pole_f} (sense of rotation)") } else { pole_f.into() }, pole_s.into(), if !a.no_verdict.is_empty() { "-".into() } else if pole_f == pole_s { "same".into() } else { "differs".into() }]);
     rows.push([
         "Image mirrored".into(),
         if a.mirrored { "flipped by you".into() } else { "not known from the motion".into() },

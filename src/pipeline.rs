@@ -190,9 +190,6 @@ pub struct Analysis {
     pub heads: Vec<Vec<(f64, f64)>>,
     pub masked_heads: usize,
     pub static_heads: usize,
-    /// Per frame difference: the share of the frame with moving cloud; heads on cloud left out.
-    pub cloud_share: Vec<f64>,
-    pub cloud_heads: usize,
     pub masks: Vec<[f64; 4]>,
     pub range_note: Option<String>,
     pub trails: Option<Trails>,
@@ -674,8 +671,8 @@ pub fn lens_from_json(p: &Path) -> Result<Fisheye, String> {
 /// resampling spread; the per-track pole (40 tracks or more) lies within 0.6 deg of the rotation-fit pole with a scatter
 /// of at most 3 deg; the method spread is at most 5 deg, the resampled sd at most 1.5 deg and the field at least 60 deg;
 /// and the camera is seen to point up: the edge of the sky with trails was measured all round (`edge_tilt`) with a
-/// cosine amplitude of at most 5 deg. Without that check a tilted camera passes every motion test (holdout v0.2.6:
-/// ASK077, PENTELI and an ALMA fulldome, whose footage agrees with the catalog lens axis, 5 to 16 deg off the site).
+/// cosine amplitude of at most 5 deg. The motion of the stars cannot show a camera tilt, so a tilted camera passes
+/// every motion test. This condition was added after holdout results were seen.
 pub fn track_pole_releases(why: &[String], tp: Option<&crate::tracks::TrackPoles>, method_spread: f64, sd: f64, field: f64, edge_tilt: Option<f64>) -> bool {
     let soft = |w: &String| w.starts_with("the field across the frame") || w.starts_with("the lens rules, the centre held") || w.starts_with("the resampled pairs");
     let agrees = tp.is_some_and(|t| t.tracks >= 40 && t.offset_deg <= 0.6 && t.mad_deg <= 3.0);
@@ -1116,7 +1113,6 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let boot_method: String;
     let mut used = vec![true; frames.len()];
     let (mut heads, mut masked_heads, mut static_heads, mut trails, mut stack_gray) = (vec![], 0, 0, None, None);
-    let (mut cloud_share, mut cloud_heads): (Vec<f64>, usize) = (vec![], 0);
     let mut view_frame = frames.len() - 1;
     let mut drop_rules = vec![];
     let (mut outside_heads, mut circle_full) = (0, None);
@@ -1488,22 +1484,6 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             }
         }
         static_heads = sc.static_heads;
-        cloud_share = sc.cloud_share.clone();
-        cloud_heads = sc.cloud_heads;
-        {
-            let cl: Vec<f64> = sc.cloud_share.iter().copied().filter(|v| *v > 0.0).collect();
-            let full = sc.cloud_share.iter().filter(|v| **v > 0.5).count();
-            if !cl.is_empty() {
-                notes.push(format!(
-                    "Moving cloud: {} of {} frame differences show moving cloud (largest share of the frame {:.0} %); {} heads on cloud were left out{}.",
-                    cl.len(),
-                    sc.cloud_share.len(),
-                    cl.iter().cloned().fold(0.0, f64::max) * 100.0,
-                    sc.cloud_heads,
-                    if full > 0 { format!(", and {full} differences with most of the frame clouded gave no heads") } else { String::new() }
-                ));
-            }
-        }
         heads = sc.heads;
         detect = Some(d);
         track = Some(t);
@@ -1950,8 +1930,6 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         heads,
         masked_heads,
         static_heads,
-        cloud_share,
-        cloud_heads,
         masks: o.masks.clone(),
         range_note,
         trails,
@@ -2076,8 +2054,6 @@ impl Analysis {
             "masks": self.masks,
             "heads_masked": self.masked_heads,
             "heads_static": self.static_heads,
-            "heads_on_cloud": self.cloud_heads,
-            "cloud_share_per_difference": self.cloud_share.iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
             "camera": self.cam,
             "fov_deg": self.fov_deg(),
             "sky": self.sky,

@@ -50,6 +50,18 @@ star-trails analyze my_frames/ --out results/
 star-trails analyze my_frames/ --lat -29.26 --out results/     # also compare with a known latitude
 ```
 
+## What footage works
+
+Star Trails is made for clear footage from a fixed camera:
+
+- stars clearly visible over a good part of the frame, with little cloud, moonlight or twilight,
+- a camera that does not move, zoom or pan, and no cuts inside the chosen frames (`--frames` picks one part),
+- enough frames for the stars to move clearly, with no stabilising or warping in the edit,
+- for a latitude from the stars: a wide fisheye or 360 frame, with the camera pointed straight up,
+- for a latitude from the horizon: at least 90° of clear horizon.
+
+Unsuitable footage may get no verdict or no latitude. Cloudy clips and normal lenses that face away from the pole are common cases.
+
 ## What you get
 
 <table>
@@ -180,7 +192,7 @@ under four hypotheses (north or south pole, mirrored or not), the vote and match
 It only reports, at the top of the results:
 "Mirror check: the star pattern says this footage is mirrored left to right (south pole, mirrored; N stars matched). The analysis below uses the footage as given. Turn on 'mirrored' (--mirrored) to flip it."
 It changes nothing: the footage-only results stay as the footage gives them. In the window a "Flip and re-run" button sets "mirrored" and runs again;
-on the command line the hint names the flag. The verdict needs at least 50 matched stars and 3 times as many as the next hypothesis: a chance alignment of many heads gives tens of matches. On the dev and holdout pools (119 clips) 94 verdicts were clear, and every one named the pole the site can see; the cameras set to `--mirrored` by hand (ASK027, ASK036, ASK056, ASK070, ASK077) all came out mirrored, apart from two weak ASK036 nights that came out unclear. When the vote is not clear the line says so.
+on the command line the hint names the flag. The verdict needs at least 50 matched stars and 3 times as many as the next hypothesis: a chance alignment of many heads gives tens of matches. In an earlier check on the dev and holdout pools (119 clips) 94 verdicts were clear, and every one named the pole the site can see. Holdout influenced v0.2.7, so it is a regression check, not independent evidence. The dev cameras set to `--mirrored` by hand (ASK027, ASK036, ASK056, ASK070) all came out mirrored, apart from two weak ASK036 nights that came out unclear. When the vote is not clear the line says so.
 The JSON holds `mirror_check`: the verdict, the matched stars of each hypothesis, the brightest matched stars and the seconds it took.
 `--no-mirror-check` skips it.
 
@@ -426,11 +438,12 @@ The camera-up rule needs a camera that points straight up. The horizon gives the
    The latitude is the altitude of the pole above the horizon plane: latitude = 90° − angle(zenith, north pole).
    It does not need the camera to point up, so it also works for a normal lens aimed at the pole.
    The spread is a bootstrap of the edge points (50 resamples) with the spread of the pole added.
+   It also includes the latitude change when the edge points rise or fall by 1° from one end of the clear arc to the other.
 
 The Horizon section of the results gives the number of edge points, the azimuth covered by clear horizon (edge points within 1° of the plane),
 how high the terrain sits, the quality, the tilt, the latitude from the horizon and the camera-up latitude next to it.
 The input view and the 360 frame show the edge points (green on the horizon, grey raised by terrain) and the fitted horizon (magenta).
-When the clear horizon covers less than 40° of azimuth, has fewer than 15 points, holds under 40 % of the edge points up to 10° above it,
+When the clear horizon covers less than 90° of azimuth, has fewer than 15 points, holds under 40 % of the edge points up to 10° above it,
 lies more than 0.5° (RMS) off the plane, or the bootstrap spread is over 1°, the results say "Horizon: not enough clear horizon to measure the tilt".
 A clear horizon over 180° or more of azimuth, with 70 % of those edge points on it and an RMS under 0.3°, is marked high quality (sea or flat plain).
 With a good horizon and no `--lat`, the 360 frame and the
@@ -601,8 +614,9 @@ The tab changes no measured number. The HTML report, `--details` and `NAME_ring_
 ## Sky sphere
 
 The "Sky sphere" tab paints every footage pixel at its direction on a unit sphere about the observer, and shows it
-from the inside (a pinhole view of the dome: drag to look around, scroll or the slider for the field) or from the outside,
-with a marker for the observer at the centre. The mapping is the inverse of the fitted lens:
+from the inside (drag to look around, scroll or the slider for the field) or from the outside,
+with a marker for the observer at the centre. The inside view is a dome (an equidistant fisheye, up to 360°)
+or a camera view (a pinhole, up to 150°). The mapping is the inverse of the fitted lens:
 
 ```
 r      = √((x − cx)² + (y − cy)²)            distance of the pixel from the lens centre
@@ -951,6 +965,21 @@ Screenshots of the window, rendered offscreen:
 ```
 STAR_TRAILS_INPUT=<frames> STAR_TRAILS_SHOTS=<folder> cargo test --release screenshots -- --ignored
 ```
+
+## Validation of v0.2.7
+
+The dev and holdout figures below come from an earlier v0.2.7 release-candidate build. Its commit was not recorded. They are not results of this release. The full pool was not run again on the release build.
+
+| Build | Set | Clips with a latitude | Median signed error | Median absolute error | Within 3° | Wrong hemisphere |
+|---|---|---|---|---|---|---|
+| v0.2.7 release candidate | dev | 45 of 84 | +0.25° | 1.50° | 38 of 45 | 0 |
+| v0.2.7 release candidate | holdout | 9 of 35 | -0.21° | 1.75° | 5 of 9 | 0 |
+
+- From v0.2.6 to the release candidate, dev coverage rose from 37 to 45 of 84 clips. The dev median absolute error rose from 1.34° to 1.50°. Holdout coverage stayed at 9 of 35.
+- The earlier tag rule was not met. It required more coverage, with no worse median absolute error and no smaller share within 3°, on dev and holdout. The owner chose to release.
+- Holdout influenced the development of v0.2.7. It is a regression check, not independent evidence. The edge-tilt condition of the per-track rule was added after holdout results were seen. Holdout results were also looked at for the 90° horizon arc limit and for a lens-centre cap that was removed before release.
+- A clip in the wrong hemisphere counts as a clip with a latitude, and its signed error is included.
+- These figures score the latitude from the stars. They do not test the latitude from the horizon, the 90° arc limit or the held-centre check. Neither the 90° limit nor the held-centre check was tested on the CTIO clip.
 
 ## References
 

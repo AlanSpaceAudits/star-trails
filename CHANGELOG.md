@@ -16,7 +16,27 @@ All releases of Star Trails. Dates are UTC.
   A camera that moved or a scene change in a 360 video (the pole of the thirds of the clip apart) stops the run and names the parts to run separately.
 - `--dim-ground` (window: "dim the ground"): the ground below the horizon dimmed in the 360 frame and the declination layout.
 - Ring spacing tab: rings every 10° from the pole with the pixel gap between them along 8 directions, a chart of the gaps, and the pixel distance of tracked star pairs over the run; in the report, `--details` and `NAME_ring_spacing.png`.
-- README complete for every feature, with screenshots of every tab at 2x; this changelog.
+- Ring gaps drawn as coloured segments from ring to ring, also in the declination layout. Sky sphere: the inside view is a dome by default, or the earlier camera view.
+- Horizon: a latitude needs at least 90° of clear horizon (before: 40°), and its spread includes a 1° rise or fall along the arc.
+- Rectilinear and Brown lenses with no image circle: the fit runs again with the centre held at the frame centre, and the result is shown.
+  When the miss is at most 5 % larger while the centre moves and the scale changes by more than 10 %, no latitude is given.
+- A run with no verdict no longer names a pole from the sense of rotation in the results, the sky sphere, the horizon details or the catalog comparison.
+- README for every feature, with screenshots of every tab at 2x, the footage that works and the validation; this changelog.
+
+### Validation
+
+The dev and holdout figures below come from an earlier v0.2.7 release-candidate build. Its commit was not recorded. They are not results of this release. The full pool was not run again on the release build.
+
+| Build | Set | Clips with a latitude | Median signed error | Median absolute error | Within 3° | Wrong hemisphere |
+|---|---|---|---|---|---|---|
+| v0.2.7 release candidate | dev | 45 of 84 | +0.25° | 1.50° | 38 of 45 | 0 |
+| v0.2.7 release candidate | holdout | 9 of 35 | -0.21° | 1.75° | 5 of 9 | 0 |
+
+- From v0.2.6 to the release candidate, dev coverage rose from 37 to 45 of 84 clips. The dev median absolute error rose from 1.34° to 1.50°. Holdout coverage stayed at 9 of 35.
+- The earlier tag rule was not met. It required more coverage, with no worse median absolute error and no smaller share within 3°, on dev and holdout. The owner chose to release.
+- Holdout influenced the development of v0.2.7. It is a regression check, not independent evidence. The edge-tilt condition of the per-track rule was added after holdout results were seen. Holdout results were also looked at for the 90° horizon arc limit and for a lens-centre cap that was removed before release.
+- A clip in the wrong hemisphere counts as a clip with a latitude, and its signed error is included.
+- These figures score the latitude from the stars. They do not test the latitude from the horizon, the 90° arc limit or the held-centre check. Neither the 90° limit nor the held-centre check was tested on the CTIO clip.
 
 ## v0.2.6 (2026-11-29)
 
