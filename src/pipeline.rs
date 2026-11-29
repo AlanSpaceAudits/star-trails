@@ -350,38 +350,122 @@ pub fn folder_frames(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// Frames of a video file, written by ffmpeg into a temporary folder. `select`: frames a..b (1-based) and every
 /// `step`th of them, picked by ffmpeg so the others are never written. The room needed (about 1.5 bytes per pixel and
 /// frame as PNG) is checked against the free space first.
-fn video_frames(file: &Path, tmp: &Path, select: Option<(usize, usize)>, step: usize) -> Result<Vec<PathBuf>, String> {
-    if let Some((w, h, n)) = video_size(file) {
-        let (a, b) = select.map_or((1, n as usize), |(a, b)| (a.max(1), b.min(n as usize)));
-        let count = (b.saturating_sub(a) + 1).div_ceil(step.max(1)) as u64;
+fn video_frames(file: &Path, tmp: &Path, select: Option<(usize, usize)>, step: usize, progress: Progress) -> Result<Vec<PathBuf>, String> {
+    let step = step.max(1);
+    let size = video_size(file);
+    let (a, b) = match (select, size) {
+        (Some((a, b)), Some((_, _, n))) => (a.max(1), b.min(n as usize)),
+        (Some((a, b)), None) => (a.max(1), b),
+        (None, Some((_, _, n))) => (1, n as usize),
+        (None, None) => (1, 0),
+    };
+    let expected = if b >= a { (b - a + 1).div_ceil(step) } else { 0 };
+    if let Some((w, h, _)) = size {
         let parent = tmp.parent().unwrap_or(tmp);
-        space_check(count * w * h * 3 / 2, free_bytes(parent), parent)?;
+        space_check(expected as u64 * w * h * 3 / 2, free_bytes(parent), parent)?;
     }
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
-    let filter = (select.is_some() || step > 1).then(|| {
-        let (a, b) = select.unwrap_or((1, usize::MAX / 2));
-        format!("select='between(n\\,{}\\,{})*not(mod(n-{}\\,{}))'", a.max(1) - 1, b.max(1) - 1, a.max(1) - 1, step.max(1))
-    });
+    let filter = (select.is_some() || step > 1).then(|| format!("select='between(n\\,{}\\,{})*not(mod(n-{}\\,{}))'", a - 1, b.max(a) - 1, a - 1, step));
     // -fps_mode needs ffmpeg 5.1 or newer; older builds take -vsync
     let mut last = String::new();
     for sync in [["-fps_mode", "passthrough"], ["-vsync", "0"]] {
-        let out = Command::new("ffmpeg")
+        let mut child = Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-y", "-i"])
             .arg(file)
             .args(sync)
             .args(filter.iter().flat_map(|f| ["-vf".to_string(), f.clone()]))
             .arg(tmp.join("%06d.png"))
-            .output()
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|_| "ffmpeg was not found. Install ffmpeg and put it on the PATH, or give a folder of frames instead of the video.".to_string())?;
-        if out.status.success() {
-            return folder_frames(tmp);
+        let pid = child.id();
+        CHILDREN.lock().unwrap().push(pid);
+        FRAME_DIRS.lock().unwrap().push(tmp.to_path_buf());
+        // frames written so far, once a second, with the time left
+        let t0 = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {}
+                Err(e) => break Err(e.to_string()),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let done = std::fs::read_dir(tmp).map_or(0, |r| r.count());
+            if expected > 0 {
+                let el = t0.elapsed().as_secs_f64();
+                let eta = if done > 0 { format!(", about {:.0} s left", el / done as f64 * (expected.saturating_sub(done)) as f64) } else { String::new() };
+                progress(&format!("ffmpeg: {done} of {expected} frames written{eta}"), 0.05 * (done as f32 / expected as f32).min(1.0));
+            } else {
+                progress(&format!("ffmpeg: {done} frames written"), 0.0);
+            }
+        };
+        CHILDREN.lock().unwrap().retain(|&p| p != pid);
+        FRAME_DIRS.lock().unwrap().retain(|d| d != tmp);
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            use std::io::Read;
+            let _ = e.read_to_string(&mut err);
         }
-        last = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if status?.success() {
+            let mut v = folder_frames(tmp)?;
+            // the files carry the frame numbers of the video: frame a, a + step, ...
+            if a > 1 || step > 1 {
+                let mut named = vec![];
+                for (k, f) in v.iter().enumerate() {
+                    let to = tmp.join(format!("{:06}.png", a + k * step));
+                    named.push((f.clone(), to));
+                }
+                // rename from the last so a new name never meets an old one still waiting
+                for (f, to) in named.iter().rev() {
+                    std::fs::rename(f, to).map_err(|e| e.to_string())?;
+                }
+                v = folder_frames(tmp)?;
+            }
+            return Ok(v);
+        }
+        last = err.trim().to_string();
         if !last.contains("fps_mode") {
             break;
         }
     }
     Err(format!("ffmpeg could not read {}: {last}", file.display()))
+}
+
+/// ffmpeg processes started by this program that are still running.
+static CHILDREN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(vec![]);
+
+/// Frame folders being written by those processes.
+static FRAME_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+
+/// Stops every ffmpeg this program started (window closed, run cancelled) and removes the frames it was writing.
+pub fn kill_children() {
+    for pid in CHILDREN.lock().unwrap().drain(..) {
+        #[cfg(unix)]
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+    }
+    for d in FRAME_DIRS.lock().unwrap().drain(..) {
+        if !KEEP_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod child_tests {
+    #[test]
+    fn kill_children_stops_a_running_child() {
+        let mut c = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let d = std::env::temp_dir().join(format!("st_kill_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        super::CHILDREN.lock().unwrap().push(c.id());
+        super::FRAME_DIRS.lock().unwrap().push(d.clone());
+        super::kill_children();
+        let st = c.wait().unwrap();
+        assert!(!st.success() && !d.exists());
+    }
 }
 
 /// One image: analysed as a level frame (360 or panorama) or a lens photo. An explicit kind wins over the shape.
@@ -896,7 +980,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let t = work_dir().join(format!("star-trails-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
         tmp = Some(std::sync::Arc::new(TempDir(t.clone())));
         pre_selected = o.frames.is_some() || o.frame_step > 1;
-        (video_frames(input, &t, o.frames, o.frame_step)?, false)
+        (video_frames(input, &t, o.frames, o.frame_step, progress)?, false)
     } else {
         return Err(format!("{}: not found", input.display()));
     };

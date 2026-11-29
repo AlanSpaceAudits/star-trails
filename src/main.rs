@@ -341,7 +341,11 @@ fn cli(a: &[String]) -> Result<(), String> {
             }
             eprintln!("time {:.1} s", t0.elapsed().as_secs_f64());
         }
-        "gui" => return app::run(a.get(1).map(PathBuf::from)),
+        "gui" => {
+            let r = app::run(a.get(1).map(PathBuf::from));
+            star_trails::pipeline::kill_children();
+            return r;
+        }
         "-h" | "--help" | "help" => println!("{USAGE}"),
         o => return Err(format!("unknown command '{o}'\n\n{USAGE}")),
     }
@@ -370,7 +374,10 @@ fn main() {
         }
     }
     if a.is_empty() {
-        if let Err(e) = app::run(None) {
+        let r = app::run(None);
+        // the window is closed: stop any ffmpeg it started
+        star_trails::pipeline::kill_children();
+        if let Err(e) = r {
             eprintln!("window: {e}");
             std::process::exit(1);
         }

@@ -10,6 +10,7 @@ All releases of Star Trails. Dates are UTC.
   A per-track pole more than 1° from the rotation-fit pole holds the latitude back whatever else passes.
 - Work folder for the unpacked frames (`--work-dir`, window field remembered between sessions), a check of the free space before unpacking,
   frames always deleted at the end (`--keep-frames` keeps them), leftover folders of ended runs removed at start; `--frame-step N` (window: "Frame step").
+- Only the chosen frames of a video are unpacked (`--frames`, `--frame-step`), named by their frame number; progress shows frames written and the time left; closing the window stops its ffmpeg and removes its frames.
 - README complete for every feature, with screenshots of every tab at 2x; this changelog.
 
 ## v0.2.6 (2026-11-29)
