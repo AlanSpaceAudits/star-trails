@@ -502,6 +502,33 @@ The file dialogs use `xdg-desktop-portal`.
 
 For a video file the program calls `ffmpeg` to write the frames to a temporary folder. Without ffmpeg, give a folder of frames.
 
+## Sky sphere
+
+The "Sky sphere" tab paints every footage pixel at its direction on a unit sphere about the observer, and shows it
+from the inside (a pinhole view of the dome: drag to look around, scroll or the slider for the field) or from the outside,
+with a marker for the observer at the centre. The mapping is the inverse of the fitted lens:
+
+```
+r      = √((x − cx)² + (y − cy)²)            distance of the pixel from the lens centre
+θ      = rule⁻¹(r / k)                        angle from the lens axis (closed form, or Newton for polynomial and Brown)
+φ      = atan2(y − cy, x − cx)                angle around the axis
+v      = (sin θ cos φ, sin θ sin φ, cos θ)    unit vector in the lens frame
+```
+
+The view is laid out with the zenith in use (the horizon zenith when it is good, else the lens axis) as up and north from the pole,
+so the pole sits where it is on the sky. Overlays: the fitted rotation axis through both poles (amber), the circles of fixed
+declination every 15° (grey), the celestial equator (white) and the horizon when it is measured (magenta).
+The source is the trail stack or the playback (frames or the running trails): played on the sphere, the trails grow as circles about the axis.
+With "software mount" each frame is turned back about the axis by the fitted turn, so the stars stay fixed and the ground turns.
+
+`--sphere-video` writes `NAME_sky_sphere.mp4` (1920 × 1080, 25 fps): 20 s looking around from the inside (one turn in azimuth,
+the view rising and falling between 20° and 70° of altitude, 90° field), then 4 s of the sphere from the outside.
+
+<table><tr>
+<td width="50%"><img src="docs/images/gui_sky_sphere.png" alt="Sky sphere, inside"><br><sub><b>Inside.</b> ESO La Silla: the trails circle the south celestial pole on the dome; the ridge cuts the sky.</sub></td>
+<td width="50%"><img src="docs/images/gui_sky_sphere_outside.png" alt="Sky sphere, outside"><br><sub><b>Outside.</b> The same sphere from outside, with the axis through both poles and the observer at the centre.</sub></td>
+</tr></table>
+
 ## The window
 
 Start the program with no arguments, or with `star-trails gui`.

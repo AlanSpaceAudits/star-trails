@@ -18,3 +18,4 @@ pub mod horizon;
 pub mod klt;
 pub mod mount;
 pub mod mount_synth;
+pub mod sphere;
