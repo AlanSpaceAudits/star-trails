@@ -654,7 +654,7 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--pole north
 
 | Option | Meaning |
 |---|---|
-| `--kind` | Blank: one image is a photo; frames twice as wide as high are equirect; other frames are fisheye. `panorama`: a stitched horizontal panorama (see Panoramas). A kind that is given always wins over the frame shape. |
+| `--kind` | Blank: one image is a photo; a video tagged as spherical (equirectangular projection in its stream side data, as YouTube 360 files are) is equirect whatever its ratio; untagged frames between 1.8 and 2.1 times as wide as high are equirect, with a note naming the ratio; other frames are fisheye. The results say which kind was used and why. `panorama`: a stitched horizontal panorama (see Panoramas). A kind that is given always wins over the frame shape. |
 | `--lat` | Latitude of the camera in degrees, south negative. Blank: measured from the stars. Given: sets the zenith (fisheye) and is shown next to the latitude from the stars. |
 | `--out` | Output folder. Default: `star_trails_out` next to the input. |
 | `--size` | Size of the 360 frame and the declination layout. Default `3200x1600`. |

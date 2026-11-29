@@ -11,6 +11,7 @@ All releases of Star Trails. Dates are UTC.
 - Work folder for the unpacked frames (`--work-dir`, window field remembered between sessions), a check of the free space before unpacking,
   frames always deleted at the end (`--keep-frames` keeps them), leftover folders of ended runs removed at start; `--frame-step N` (window: "Frame step").
 - Only the chosen frames of a video are unpacked (`--frames`, `--frame-step`), named by their frame number; progress shows frames written and the time left; closing the window stops its ffmpeg and removes its frames.
+- A video tagged as spherical (equirectangular) is read as a 360 frame whatever its ratio (a 3840 × 2048 YouTube 360 file was taken for a fisheye); untagged ratios 1.8 to 2.1 too, with a note; the results give the kind and why.
 - README complete for every feature, with screenshots of every tab at 2x; this changelog.
 
 ## v0.2.6 (2026-11-29)

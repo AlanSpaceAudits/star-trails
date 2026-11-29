@@ -197,7 +197,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
         what: "What was read.".into(),
         blocks: vec![Block::Rows(vec![
             ("Input".into(), vec![t(a.input.clone())]),
-            ("Kind".into(), vec![if a.kind_auto { m(format!("{kind} (from the frames)")) } else { g(format!("{kind} (chosen)")) }]),
+            ("Kind".into(), vec![if a.kind_auto { m(format!("{kind}, {}", a.kind_reason)) } else { g(format!("{kind} (chosen)")) }]),
             ("Frames".into(), vec![m(sep(a.frames))]),
             ("Frame size".into(), vec![m(format!("{} × {} px", sep(a.w), sep(a.h)))]),
         ])],

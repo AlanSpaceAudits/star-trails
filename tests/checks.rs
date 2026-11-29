@@ -296,3 +296,11 @@ fn work_folder_space_and_stale_cleanup() {
     }
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn spherical_tag_marks_a_360_video() {
+    // ffprobe -show_streams of a YouTube 360 file (3840 x 2048, ratio 1.875)
+    let j = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/ffprobe_spherical.json")).unwrap();
+    assert_eq!(star_trails::pipeline::spherical_projection(&j).as_deref(), Some("equirectangular"));
+    assert_eq!(star_trails::pipeline::spherical_projection(r#"{"streams":[{"codec_type":"video","width":1920,"height":1080}]}"#), None);
+}

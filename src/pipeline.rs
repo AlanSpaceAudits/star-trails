@@ -145,6 +145,8 @@ pub struct Analysis {
     pub stem: String,
     pub kind: Kind,
     pub kind_auto: bool,
+    /// Why this kind: chosen, the spherical tag of the file, the frame ratio.
+    pub kind_reason: String,
     pub frames: usize,
     pub w: usize,
     pub h: usize,
@@ -466,6 +468,19 @@ mod child_tests {
         let st = c.wait().unwrap();
         assert!(!st.success() && !d.exists());
     }
+}
+
+/// Projection named by the spherical side data of the first video stream in ffprobe JSON (-show_streams), lower case.
+pub fn spherical_projection(probe_json: &str) -> Option<String> {
+    let j: serde_json::Value = serde_json::from_str(probe_json).ok()?;
+    let s = j["streams"].as_array()?.iter().find(|s| s["codec_type"] == "video" || s["width"].is_number())?;
+    let sd = s["side_data_list"].as_array()?.iter().find(|d| d["side_data_type"].as_str().is_some_and(|t| t.to_ascii_lowercase().contains("spherical")))?;
+    Some(sd["projection"].as_str().unwrap_or("unknown").to_ascii_lowercase())
+}
+
+fn spherical_projection_of(file: &Path) -> Option<String> {
+    let out = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json"]).arg(file).output().ok()?;
+    spherical_projection(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// One image: analysed as a level frame (360 or panorama) or a lens photo. An explicit kind wins over the shape.
@@ -1039,12 +1054,20 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let kind_auto = o.kind.is_none();
     // an explicit kind always wins over the frame shape; one 360 image is analysed as a photo of a 360 frame
     let still = single || frames.len() < 2;
-    let kind = match o.kind {
-        Some(Kind::Equirect) if still => Kind::Photo,
-        Some(k) => k,
-        None if single || frames.len() < 2 => Kind::Photo,
-        None if is_equirect(w, h) => Kind::Equirect,
-        None => Kind::Fisheye,
+    // a video tagged as spherical (equirectangular projection) is a 360 frame whatever its ratio
+    let tagged = (o.kind.is_none() && input.is_file() && !single).then(|| spherical_projection_of(input)).flatten();
+    let ratio = w as f64 / h as f64;
+    let (kind, kind_reason) = match o.kind {
+        Some(Kind::Equirect) if still => (Kind::Photo, "chosen (one 360 image is read as a photo of a 360 frame)".to_string()),
+        Some(k) => (k, "chosen".to_string()),
+        None if single || frames.len() < 2 => (Kind::Photo, "one image".to_string()),
+        None if tagged.as_deref() == Some("equirectangular") => (Kind::Equirect, "from the file's spherical tag (equirectangular projection)".to_string()),
+        None if is_equirect(w, h) => (Kind::Equirect, "from the frame ratio 2:1".to_string()),
+        None if (1.8..=2.1).contains(&ratio) => {
+            notes.push(format!("The frames are {w} × {h} (ratio {ratio:.3}:1) with no spherical tag: read as a 360 frame. Use --kind fisheye if they are not."));
+            (Kind::Equirect, format!("from the frame ratio {ratio:.3}:1 (no spherical tag)"))
+        }
+        None => (Kind::Fisheye, "from the frames (not 360)".to_string()),
     };
     if matches!(kind, Kind::Photo | Kind::Panorama) && frames.len() > 1 {
         notes.push(format!("Photo mode on a frame sequence: the last frame ({}) is used as the photo.", last.file_name().and_then(|s| s.to_str()).unwrap_or("")));
@@ -1752,6 +1775,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         stem,
         kind,
         kind_auto,
+        kind_reason,
         frames: frames.len(),
         w,
         h,
