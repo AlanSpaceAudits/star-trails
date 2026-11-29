@@ -362,20 +362,28 @@ pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32
         by_mean.sort_by(|a, b| means[*b].total_cmp(&means[*a]));
         let bright: Vec<usize> = by_mean.iter().copied().take(15).filter(|&i| means[i] > mm + 20.0).collect();
         let u: Vec<usize> = (0..frames.len()).filter(|&i| used[i]).collect();
-        let pick: Vec<usize> = if bright.len() >= 5 { bright } else { (0..u.len().min(31)).map(|k| u[k * u.len() / u.len().min(31).max(1)]).collect() };
-        let g: Vec<Vec<u8>> = pick.par_iter().map(|&k| load(&frames[k]).map(|f| f.2)).collect::<Result<_, _>>()?;
-        let mut med = vec![0u8; w * h];
-        med.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            let mut v = vec![0u8; g.len()];
-            for (x, o) in row.iter_mut().enumerate() {
-                for (k, f) in g.iter().enumerate() {
-                    v[k] = f[y * w + x];
+        let spread: Vec<usize> = (0..u.len().min(31)).map(|k| u[k * u.len() / u.len().min(31).max(1)]).collect();
+        let median_circle = |pick: &[usize]| -> Result<Option<Circle>, String> {
+            let g: Vec<Vec<u8>> = pick.par_iter().map(|&k| load(&frames[k]).map(|f| f.2)).collect::<Result<_, _>>()?;
+            let mut med = vec![0u8; w * h];
+            med.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                let mut v = vec![0u8; g.len()];
+                for (x, o) in row.iter_mut().enumerate() {
+                    for (k, f) in g.iter().enumerate() {
+                        v[k] = f[y * w + x];
+                    }
+                    let mid = v.len() / 2;
+                    *o = *v.select_nth_unstable(mid).1;
                 }
-                let mid = v.len() / 2;
-                *o = *v.select_nth_unstable(mid).1;
-            }
-        });
-        find_circle(&med, w, h)
+            });
+            Ok(find_circle(&med, w, h))
+        };
+        // both candidates; the edge that fits a circle more closely wins
+        let mut cands = vec![median_circle(&spread)?];
+        if bright.len() >= 5 {
+            cands.push(median_circle(&bright)?);
+        }
+        cands.into_iter().flatten().min_by(|a, b| (a.rms / a.r).total_cmp(&(b.rms / b.r)))
     } else {
         None
     };
