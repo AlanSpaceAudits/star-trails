@@ -1,7 +1,7 @@
 //! Playback of the source footage in the three views, with the circles of fixed declination, and the mp4 export.
 
 use crate::camera::Cam;
-use crate::imgproc::{load_rgb, polyline, remap};
+use crate::imgproc::{load_rgb_m, polyline, remap};
 use crate::pipeline::{Analysis, TempDir};
 use crate::sky::{Sky, AMBER};
 use image::RgbImage;
@@ -37,6 +37,7 @@ pub struct Player {
     pub h: usize,
     pub heads: Arc<Vec<Vec<(f64, f64)>>>,
     pub factor: f64,
+    pub mirror: bool,
     _tmp: Option<Arc<TempDir>>,
 }
 
@@ -51,6 +52,7 @@ impl Player {
             h: a.h,
             heads: Arc::new(a.heads.clone()),
             factor: a.detect.map_or(1.0, |d| d.factor as f64),
+            mirror: a.mirrored,
             _tmp: a.tmp.clone(),
         }
     }
@@ -90,7 +92,7 @@ impl Player {
 
     /// One source frame laid out in a view.
     pub fn render(&self, m: &ViewMap, idx: usize) -> Result<RgbImage, String> {
-        let f = load_rgb(&self.frames[idx])?;
+        let f = load_rgb_m(&self.frames[idx], self.mirror)?;
         let (fw, fh) = (f.width() as usize, f.height() as usize);
         let d = remap(f.as_raw(), fw, fh, 3, m.w, m.h, |x, y| m.src[y * m.w + x]);
         Ok(RgbImage::from_raw(m.w as u32, m.h as u32, d).unwrap())

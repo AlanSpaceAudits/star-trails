@@ -22,6 +22,24 @@ impl GrayF {
     }
 }
 
+/// RGB frame, flipped left to right when `mirror` is set.
+pub fn load_rgb_m(path: &Path, mirror: bool) -> Result<RgbImage, String> {
+    let mut im = load_rgb(path)?;
+    if mirror {
+        image::imageops::flip_horizontal_in_place(&mut im);
+    }
+    Ok(im)
+}
+
+/// Gray frame, flipped left to right when `mirror` is set.
+pub fn load_gray_m(path: &Path, mirror: bool) -> Result<(usize, usize, Vec<u8>), String> {
+    let (w, h, mut g) = load_gray(path)?;
+    if mirror {
+        g.par_chunks_mut(w).for_each(|row| row.reverse());
+    }
+    Ok((w, h, g))
+}
+
 pub fn load_rgb(path: &Path) -> Result<RgbImage, String> {
     image::open(path).map(|i| i.to_rgb8()).map_err(|e| format!("{}: {e}", path.display()))
 }

@@ -125,14 +125,15 @@ pub fn fit(gray: &[u8], w: usize, h: usize, equirect: bool, center: Option<(f64,
         (None, Some((x, y, _))) => (x, y, format!("centre of the image circle ({x:.1}, {y:.1})")),
         (None, None) => (w as f64 / 2.0, h as f64 / 2.0, "centre of the frame".to_string()),
     };
-    let models = lens.map_or(Lens::ALL.to_vec(), |l| vec![l]);
+    // a photo gives no lens parameters beyond the scale: the rules with fitted extras are not tried
+    let models = lens.map_or(Lens::ALL.iter().copied().filter(|l| l.extra() == 0).collect(), |l| vec![l]);
     let fits: Vec<PhotoFit> = models
         .iter()
         .map(|&l| {
             let (k, k_from) = match (fov_deg, circle) {
-                (Some(fv), _) => (half_side / l.fwd(fv.to_radians() / 2.0), format!("field {fv} deg across the frame given")),
-                (None, Some((_, _, r))) => (r / l.fwd(PI / 2.0), format!("image circle radius {r:.1} px taken as 90 deg")),
-                (None, None) => (half_side / l.fwd(PI / 2.0), "no image circle found: 180 deg across the frame".to_string()),
+                (Some(fv), _) => (half_side / l.fwd((fv.to_radians() / 2.0).min(0.95 * l.max_theta())), format!("field {fv} deg across the frame given")),
+                (None, Some((_, _, r))) => (r / l.fwd((PI / 2.0).min(0.95 * l.max_theta())), format!("image circle radius {r:.1} px taken as 90 deg")),
+                (None, None) => (half_side / l.fwd((PI / 2.0).min(0.95 * l.max_theta())), "no image circle found: 180 deg across the frame".to_string()),
             };
             let cam = Fisheye { cx, cy, k, model: l };
             let lim = cam.theta_at((w as f64).hypot(h as f64) / 2.0).min(PI / 2.0 * 1.02);

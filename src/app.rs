@@ -71,6 +71,7 @@ struct App {
     frame_range: String,
     interval: String,
     center_on_circle: bool,
+    mirrored: bool,
     lat: String,
     size: String,
     step: String,
@@ -104,9 +105,10 @@ impl Default for App {
             frame_range: String::new(),
             interval: String::new(),
             center_on_circle: false,
+            mirrored: false,
             lat: String::new(),
             size: "3200x1600".into(),
-            step: "5".into(),
+            step: String::new(),
             fov: String::new(),
             center: String::new(),
             credit: String::new(),
@@ -173,7 +175,7 @@ impl App {
             kind: self.kind,
             lat: num(&self.lat, "latitude")?,
             size: (size.0 as usize, size.1 as usize),
-            step: self.step.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("step: a whole number from 1")?,
+            step: if self.step.trim().is_empty() { None } else { Some(self.step.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("step: a whole number from 1")?) },
             fov: num(&self.fov, "field of view")?,
             center: pair(&self.center, ',', "centre")?,
             lens: self.lens,
@@ -181,6 +183,7 @@ impl App {
             masks: star_trails::pipeline::parse_masks(&self.masks)?,
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
             center_on_circle: self.center_on_circle,
+            mirrored: self.mirrored,
             interval: num(&self.interval, "interval")?.filter(|x| *x > 0.0),
             credit: self.credit.clone(),
         })
@@ -342,13 +345,16 @@ impl App {
             ui.end_row();
             field(ui, "Latitude (deg, S negative)", &mut self.lat, "blank: measure it from the stars (camera pointed straight up)");
             field(ui, "Output size", &mut self.size, "W x H");
-            field(ui, "Pair step (frames)", &mut self.step, "5");
+            field(ui, "Pair step (frames)", &mut self.step, "blank: up to 5, from the star motion");
             field(ui, "Top declination (deg)", &mut self.dec_top, "blank: top of the covered sky");
             field(ui, "Masks x,y,w,h", &mut self.masks, "regions to ignore, ';' between; blank: none");
             field(ui, "Frames", &mut self.frame_range, "first..last, e.g. 10..300; blank: all");
             field(ui, "Interval (s)", &mut self.interval, "seconds between frames; blank: turn from the fit");
             ui.label("Lens centre");
             ui.checkbox(&mut self.center_on_circle, "hold on the image circle");
+            ui.end_row();
+            ui.label("Footage");
+            ui.checkbox(&mut self.mirrored, "mirrored (flip left to right)");
             ui.end_row();
             field(ui, "Photo: field (deg)", &mut self.fov, "across the shorter side; blank: image circle = 180");
             field(ui, "Photo: centre x,y", &mut self.center, "blank: image circle or frame centre");

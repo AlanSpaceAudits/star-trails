@@ -2,7 +2,7 @@
 //! for each fisheye lens model, and the rotation test over long frame gaps.
 
 use crate::camera::{axis, rotate, Cam, Equirect, Fisheye, Lens, V3};
-use crate::imgproc::{components, gauss_kernel, load_gray, percentile, sep_filter, GrayF};
+use crate::imgproc::{components, gauss_kernel, load_gray_m, percentile, sep_filter, GrayF};
 use crate::lm;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -23,15 +23,17 @@ pub struct Detect {
     pub area_max: usize,
     pub max_dist: f64,
     pub step: usize,
+    /// Median motion of a star between frames, detection-grid px (0 when the step was given).
+    pub motion: f64,
 }
 
 impl Detect {
     /// Settings for a detection grid of the given side, frames taken as they are.
     pub fn new(side: f64, step: usize) -> Detect {
         if side > 1536.0 {
-            Detect { factor: 1, side, threshold: 14.0, area_min: 8, area_max: 800, max_dist: 50.0 * side / 2048.0, step }
+            Detect { factor: 1, side, threshold: 14.0, area_min: 8, area_max: 800, max_dist: 50.0 * side / 2048.0, step, motion: 0.0 }
         } else {
-            Detect { factor: 1, side, threshold: 18.0, area_min: 3, area_max: 200, max_dist: 25.0 * side / 1024.0, step }
+            Detect { factor: 1, side, threshold: 18.0, area_min: 3, area_max: 200, max_dist: 25.0 * side / 1024.0, step, motion: 0.0 }
         }
     }
     /// Settings for frames of w x h.
@@ -80,6 +82,8 @@ pub struct ScanOpts {
     pub masks: Vec<[f64; 4]>,
     /// Look for the lens image circle and keep heads inside 0.95 of its radius.
     pub circle: bool,
+    /// Flip every frame left to right first.
+    pub mirror: bool,
 }
 
 /// One reason frames were left out, in plain words, and how many.
@@ -312,7 +316,7 @@ pub fn find_circle(g: &[u8], w: usize, h: usize) -> Option<Circle> {
 /// against the frame before, then the frame selection, the median frame and the image circle. Second pass: the heads
 /// of each consecutive pair of used frames and the high-pass trail stack. Frames are decoded in parallel batches.
 pub fn scan(frames: &[PathBuf], d: &Detect, o: &ScanOpts, progress: &(dyn Fn(f32) + Sync)) -> Result<Scan, String> {
-    let load = |p: &PathBuf| load_gray(p).map(|(w, h, g)| box_down(&g, w, h, d.factor));
+    let load = |p: &PathBuf| load_gray_m(p, o.mirror).map(|(w, h, g)| box_down(&g, w, h, d.factor));
     let r = ((6.0 * d.side / 1024.0).round() as usize).max(2);
     let batch = 12;
     let (mut w, mut h) = (0, 0);
@@ -508,7 +512,12 @@ impl Model {
     /// Camera and rotation (axis, turn) of a parameter vector.
     pub fn unpack(&self, q: &[f64]) -> (Cam, V3, f64, f64, f64) {
         match *self {
-            Model::Fisheye(l) => (Cam::Fisheye(Fisheye { cx: q[0], cy: q[1], k: q[2], model: l }), axis(q[3], q[4]), q[3], q[4], q[5]),
+            Model::Fisheye(l) => {
+                // full vector: cx, cy, k, the rule's extra parameters, u, w, a
+                let e = l.extra();
+                let model = l.with(&q[3..3 + e]);
+                (Cam::Fisheye(Fisheye { cx: q[0], cy: q[1], k: q[2], model }), axis(q[3 + e], q[4 + e]), q[3 + e], q[4 + e], q[5 + e])
+            }
             Model::Equirect(e) => (Cam::Equirect(e), axis(q[0], q[1]), q[0], q[1], q[2]),
         }
     }
@@ -649,16 +658,32 @@ pub fn fit(p: &[[f64; 4]], w: usize, h: usize, m: Model) -> Result<TrackFit, Str
 /// The grid of starts, with the lens centre at the image circle and its edge at 90 deg when the circle is known.
 pub fn fit_circle(p: &[[f64; 4]], w: usize, h: usize, m: Model, circle: Option<(f64, f64, f64)>, hold: Hold) -> Result<TrackFit, String> {
     let mut starts = vec![];
-    for u0 in [30.0f64, 50.0, 70.0] {
-        for w0 in (0..8).map(|i| i as f64 * 45.0) {
-            for a0 in [0.01, -0.01] {
-                starts.push(match m {
-                    Model::Equirect(_) => vec![u0.to_radians(), w0.to_radians(), a0],
-                    Model::Fisheye(l) => match circle {
-                        Some((cx, cy, r)) => vec![cx, cy, r / l.fwd(PI / 2.0), u0.to_radians(), w0.to_radians(), a0],
-                        None => vec![w as f64 / 2.0, h as f64 / 2.0, (w.min(h) as f64 / 2.0) / l.fwd(PI / 2.0), u0.to_radians(), w0.to_radians(), a0],
-                    },
-                });
+    // a wide frame without an image circle may come from an ordinary lens: also fields of 60, 90 and 120 deg
+    let wide = w.max(h) as f64 / w.min(h) as f64 > 1.2;
+    let fields: Vec<Option<f64>> = match (m, circle, wide) {
+        (Model::Fisheye(_), None, true) => vec![None, Some(60.0), Some(90.0), Some(120.0)],
+        _ => vec![None],
+    };
+    for fov in &fields {
+        for u0 in [30.0f64, 50.0, 70.0] {
+            for w0 in (0..8).map(|i| i as f64 * 45.0) {
+                for a0 in [0.01, -0.01] {
+                    starts.push(match m {
+                        Model::Equirect(_) => vec![u0.to_radians(), w0.to_radians(), a0],
+                        Model::Fisheye(l) => {
+                            let half = w.min(h) as f64 / 2.0;
+                            let (cx, cy, k) = match (circle, fov) {
+                                (Some((cx, cy, r)), _) => (cx, cy, r / l.fwd(PI / 2.0)),
+                                (None, None) => (w as f64 / 2.0, h as f64 / 2.0, half / l.fwd((PI / 2.0).min(l.max_theta()))),
+                                (None, Some(f)) => (w as f64 / 2.0, h as f64 / 2.0, half / l.fwd((f / 2.0).to_radians())),
+                            };
+                            let mut v = vec![cx, cy, k];
+                            v.extend(l.params());
+                            v.extend([u0.to_radians(), w0.to_radians(), a0]);
+                            v
+                        }
+                    });
+                }
             }
         }
     }
@@ -687,42 +712,75 @@ pub struct LensFit {
     pub by_radius: Vec<Option<f64>>,
 }
 
-/// Fits the lens models: the equidistant model from the grid of starts, the others from the equidistant fit with
-/// the frame edge at 87 deg from the lens axis and u shifted by 0, +0.2, -0.2 rad. `only`: that model (and the
-/// equidistant one it starts from); None: all four. Returns the fits and the index of the lowest median miss.
+/// Fits the lens rules: the equidistant rule from the grid of starts, the others from the equidistant fit, with the
+/// frame edge at 87 deg (90 deg on a found image circle) and at fields of 60, 90, 120 and 180 deg, and u shifted by 0,
+/// +0.2 and -0.2 rad. `only`: that rule (and the equidistant one it starts from); None: all of them, and the pick is
+/// the lowest median miss with each extra lens parameter asked to lower it by 5 %. Returns the fits and the pick.
 pub fn fit_lenses(p: &[[f64; 4]], w: usize, h: usize, only: Option<Lens>, circle: Option<(f64, f64, f64)>, hold: Hold) -> Result<(Vec<LensFit>, usize), String> {
     let eqd = fit_circle(p, w, h, Model::Fisheye(Lens::Equidistant), circle, hold)?;
     let half = circle.map_or(w.min(h) as f64 / 2.0, |c| c.2);
     let models: Vec<Lens> = match only {
         None => Lens::ALL.to_vec(),
-        Some(Lens::Equidistant) => vec![Lens::Equidistant],
+        Some(l) if l.same_rule(Lens::Equidistant) => vec![Lens::Equidistant],
         Some(l) => vec![Lens::Equidistant, l],
     };
     let Cam::Fisheye(c0) = eqd.cam else { unreachable!() };
     let r_in: Vec<f64> = p.iter().map(|t| (t[0] - c0.cx).hypot(t[1] - c0.cy)).collect();
-    let mut out = vec![];
-    for l in models {
-        let f = if l == Lens::Equidistant {
-            eqd.clone()
-        } else {
-            let k0 = half / l.fwd(if circle.is_some() { PI / 2.0 } else { 87f64.to_radians() });
-            let starts: Vec<Vec<f64>> = [0.0, 0.2, -0.2].iter().map(|du| vec![c0.cx, c0.cy, k0, eqd.u + du, eqd.w, eqd.a]).collect();
-            fit_held(p, Model::Fisheye(l), Hold { turn: hold.turn.map(|_| eqd.a), ..hold }, &starts)?
-        };
-        let bw = half / 16.0;
-        let by_radius = (0..16)
-            .map(|b| {
-                let e: Vec<f64> = f.resid.iter().zip(&r_in).filter(|(_, r)| **r >= b as f64 * bw && **r < (b + 1) as f64 * bw).map(|(e, _)| *e).collect();
-                (e.len() > 50).then(|| percentile(&e, 50.0))
-            })
-            .collect();
-        out.push(LensFit { model: l, fit: f, by_radius });
-    }
+    let fits: Vec<Result<LensFit, String>> = models
+        .par_iter()
+        .map(|&l| {
+            let f = if l.same_rule(Lens::Equidistant) {
+                eqd.clone()
+            } else {
+                let edge = if circle.is_some() { PI / 2.0 } else { 87f64.to_radians() };
+                let mut ks = vec![];
+                if edge < l.max_theta() {
+                    ks.push(half / l.fwd(edge));
+                }
+                for fov in [60.0f64, 90.0, 120.0, 180.0] {
+                    let t = (fov / 2.0).to_radians();
+                    if t < l.max_theta() {
+                        ks.push(half / l.fwd(t));
+                    }
+                }
+                let mut starts = vec![];
+                for k0 in ks {
+                    for du in [0.0, 0.2, -0.2] {
+                        let mut v = vec![c0.cx, c0.cy, k0];
+                        v.extend(l.params());
+                        v.extend([eqd.u + du, eqd.w, eqd.a]);
+                        starts.push(v);
+                    }
+                }
+                fit_held(p, Model::Fisheye(l), Hold { turn: hold.turn.map(|_| eqd.a), ..hold }, &starts)?
+            };
+            let bw = half / 16.0;
+            let by_radius = (0..16)
+                .map(|b| {
+                    let e: Vec<f64> = f.resid.iter().zip(&r_in).filter(|(_, r)| **r >= b as f64 * bw && **r < (b + 1) as f64 * bw).map(|(e, _)| *e).collect();
+                    (e.len() > 50).then(|| percentile(&e, 50.0))
+                })
+                .collect();
+            let model = match f.cam {
+                Cam::Fisheye(c) => c.model,
+                _ => l,
+            };
+            Ok(LensFit { model, fit: f, by_radius })
+        })
+        .collect();
+    let out: Vec<LensFit> = fits.into_iter().collect::<Result<_, _>>()?;
     let best = match only {
-        Some(l) => out.iter().position(|f| f.model == l).unwrap(),
-        None => (0..out.len()).min_by(|&a, &b| out[a].fit.median_px.total_cmp(&out[b].fit.median_px)).unwrap(),
+        Some(l) => out.iter().position(|f| f.model.same_rule(l)).unwrap(),
+        None => (0..out.len()).min_by(|&a, &b| out[a].score().total_cmp(&out[b].score())).unwrap(),
     };
     Ok((out, best))
+}
+
+impl LensFit {
+    /// Median miss raised by 5 % for each lens parameter beyond the scale.
+    pub fn score(&self) -> f64 {
+        self.fit.median_px * 1.05f64.powi(self.model.extra() as i32)
+    }
 }
 
 /// Bootstrap of the rotation axis: `n` resamples of the pairs (drawn with replacement, fixed seed), each fitted again

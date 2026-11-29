@@ -13,7 +13,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--mirrored]
 
   INPUT: a folder of frames (png, jpg, tif), one image, or a video file (needs ffmpeg on the PATH).
   --kind: blank: worked out from the input (one image: photo; frames twice as wide as high: equirect; else fisheye).
@@ -21,8 +21,9 @@ Usage:
          Given: sets the zenith (fisheye) and is shown next to the latitude from the stars.
   --out: output folder (default: star_trails_out next to the input).
   --size: size of the 360 frame and the declination layout (default 3200x1600).
-  --step: frame gap of the head pairs (default 5).
-  --lens: fisheye lens model (default auto: fit all four, keep the lowest median miss).
+  --step: frame gap of the head pairs (default: the largest gap up to 5 that the star motion allows).
+  --lens: lens rule: equidistant, equisolid, stereographic, orthographic, rectilinear, polynomial or brown
+          (default auto: fit all, keep the lowest median miss, each extra lens parameter must lower it by 5 %).
   --dec-top: declination at the top of the layouts (default: top of the covered sky, rounded up to 10 deg).
   --fov, --center: photo mode, fisheye: lens field across the shorter side of the frame, and lens centre.
   --credit: footage credit printed in the report.
@@ -31,6 +32,7 @@ Usage:
   --center-from: fisheye lens centre: fit (default, started at the image circle) or circle (held on the image circle).
   --interval: seconds between frames; holds the turn per frame at 360 deg x interval / 86,164.1 s.
   --details: also print the technical extras of each section.
+  --mirrored: the footage is mirrored left to right; flip every frame first.
   --video: also write playback videos of the three views with the circles (needs ffmpeg).";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
@@ -54,6 +56,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                     details = true;
                 } else if x == "--video" {
                     video = true;
+                } else if x == "--mirrored" {
+                    o.mirrored = true;
                 } else if let Some(k) = x.strip_prefix("--") {
                     let (k, v) = match k.split_once('=') {
                         Some((k, v)) => (k.to_string(), v.to_string()),
@@ -71,7 +75,7 @@ fn cli(a: &[String]) -> Result<(), String> {
                             }
                             o.size = (w as usize, h as usize);
                         }
-                        "step" => o.step = v.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("--step: a whole number from 1")?,
+                        "step" => o.step = Some(v.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("--step: a whole number from 1")?),
                         "fov" => o.fov = Some(num(&v)?),
                         "center" | "centre" => o.center = Some(parse_pair(&v, ',', "--center")?),
                         "credit" => o.credit = v,

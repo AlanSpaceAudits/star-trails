@@ -47,24 +47,70 @@ pub fn rotate(v: V3, s: V3, a: f64) -> V3 {
     [v[0] * c + sxv[0] * sn + s[0] * k, v[1] * c + sxv[1] * sn + s[1] * k, v[2] * c + sxv[2] * sn + s[2] * k]
 }
 
-/// Fisheye lens model: image radius r = k fwd(theta), theta from the lens axis.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+/// Lens rule: image radius r = k fwd(theta), theta the angle from the lens axis. Fitted extra parameters live in the
+/// variant (Kannala-Brandt k1, k2; Brown p1, p2).
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Lens {
     Equidistant,
     Equisolid,
     Stereographic,
     Orthographic,
+    Rectilinear,
+    Polynomial { k1: f64, k2: f64 },
+    Brown { p1: f64, p2: f64 },
 }
 
 impl Lens {
-    pub const ALL: [Lens; 4] = [Lens::Equidistant, Lens::Equisolid, Lens::Stereographic, Lens::Orthographic];
+    pub const ALL: [Lens; 7] = [
+        Lens::Equidistant,
+        Lens::Equisolid,
+        Lens::Stereographic,
+        Lens::Orthographic,
+        Lens::Rectilinear,
+        Lens::Polynomial { k1: 0.0, k2: 0.0 },
+        Lens::Brown { p1: 0.0, p2: 0.0 },
+    ];
     pub fn name(self) -> &'static str {
         match self {
             Lens::Equidistant => "equidistant",
             Lens::Equisolid => "equisolid",
             Lens::Stereographic => "stereographic",
             Lens::Orthographic => "orthographic",
+            Lens::Rectilinear => "rectilinear",
+            Lens::Polynomial { .. } => "polynomial",
+            Lens::Brown { .. } => "brown",
+        }
+    }
+    /// Same rule, whatever its fitted parameters.
+    pub fn same_rule(self, o: Lens) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&o)
+    }
+    /// Fitted parameters beyond the scale k.
+    pub fn params(self) -> Vec<f64> {
+        match self {
+            Lens::Polynomial { k1, k2 } => vec![k1, k2],
+            Lens::Brown { p1, p2 } => vec![p1, p2],
+            _ => vec![],
+        }
+    }
+    pub fn extra(self) -> usize {
+        self.params().len()
+    }
+    /// The rule with its extra parameters set from `p`.
+    pub fn with(self, p: &[f64]) -> Lens {
+        match self {
+            Lens::Polynomial { .. } => Lens::Polynomial { k1: p[0], k2: p[1] },
+            Lens::Brown { .. } => Lens::Brown { p1: p[0], p2: p[1] },
+            l => l,
+        }
+    }
+    /// Largest angle from the lens axis the rule can show.
+    pub fn max_theta(self) -> f64 {
+        match self {
+            Lens::Rectilinear | Lens::Brown { .. } => PI / 2.0 - 1e-6,
+            Lens::Orthographic => PI / 2.0,
+            _ => PI,
         }
     }
     /// r / k for an angle theta from the lens axis.
@@ -74,15 +120,56 @@ impl Lens {
             Lens::Equisolid => 2.0 * (th / 2.0).sin(),
             Lens::Stereographic => 2.0 * (th / 2.0).tan(),
             Lens::Orthographic => th.min(PI / 2.0).sin(),
+            Lens::Rectilinear => th.min(PI / 2.0 - 1e-6).tan(),
+            Lens::Polynomial { k1, k2 } => th + k1 * th.powi(3) + k2 * th.powi(5),
+            Lens::Brown { p1, p2 } => {
+                let u = th.min(PI / 2.0 - 1e-6).tan();
+                u * (1.0 + p1 * u * u + p2 * u.powi(4))
+            }
         }
     }
-    /// Angle theta from the lens axis for r / k.
+    /// Angle theta from the lens axis for r / k: closed form, or Newton iteration for the polynomial and Brown rules.
     pub fn inv(self, x: f64) -> f64 {
         match self {
             Lens::Equidistant => x,
             Lens::Equisolid => 2.0 * (x / 2.0).clamp(-1.0, 1.0).asin(),
             Lens::Stereographic => 2.0 * (x / 2.0).atan(),
             Lens::Orthographic => x.clamp(-1.0, 1.0).asin(),
+            Lens::Rectilinear => x.atan(),
+            Lens::Polynomial { k1, k2 } => {
+                let mut t = x;
+                for _ in 0..30 {
+                    let f = t + k1 * t.powi(3) + k2 * t.powi(5) - x;
+                    let d = 1.0 + 3.0 * k1 * t * t + 5.0 * k2 * t.powi(4);
+                    if d.abs() < 1e-9 {
+                        break;
+                    }
+                    let nt = (t - f / d).clamp(0.0, PI);
+                    if (nt - t).abs() < 1e-13 {
+                        t = nt;
+                        break;
+                    }
+                    t = nt;
+                }
+                t
+            }
+            Lens::Brown { p1, p2 } => {
+                let mut u = x;
+                for _ in 0..30 {
+                    let f = u * (1.0 + p1 * u * u + p2 * u.powi(4)) - x;
+                    let d = 1.0 + 3.0 * p1 * u * u + 5.0 * p2 * u.powi(4);
+                    if d.abs() < 1e-9 {
+                        break;
+                    }
+                    let nu = (u - f / d).max(0.0);
+                    if (nu - u).abs() < 1e-13 {
+                        u = nu;
+                        break;
+                    }
+                    u = nu;
+                }
+                u.atan()
+            }
         }
     }
     pub fn formula(self) -> &'static str {
@@ -91,6 +178,20 @@ impl Lens {
             Lens::Equisolid => "r = 2k sin(θ/2)",
             Lens::Stereographic => "r = 2k tan(θ/2)",
             Lens::Orthographic => "r = k sin θ, θ up to 90°",
+            Lens::Rectilinear => "r = k tan θ, θ below 90°",
+            Lens::Polynomial { .. } => "r = k(θ + k1 θ³ + k2 θ⁵)",
+            Lens::Brown { .. } => "r = k u(1 + p1 u² + p2 u⁴), u = tan θ",
+        }
+    }
+    pub fn inverse_formula(self) -> &'static str {
+        match self {
+            Lens::Equidistant => "θ = r / k",
+            Lens::Equisolid => "θ = 2 asin(r / 2k)",
+            Lens::Stereographic => "θ = 2 atan(r / 2k)",
+            Lens::Orthographic => "θ = asin(r / k)",
+            Lens::Rectilinear => "θ = atan(r / k)",
+            Lens::Polynomial { .. } => "θ solves θ + k1 θ³ + k2 θ⁵ = r / k (Newton iteration)",
+            Lens::Brown { .. } => "u solves u(1 + p1 u² + p2 u⁴) = r / k (Newton iteration), θ = atan u",
         }
     }
 }
@@ -98,7 +199,16 @@ impl Lens {
 impl std::str::FromStr for Lens {
     type Err = String;
     fn from_str(s: &str) -> Result<Lens, String> {
-        Lens::ALL.into_iter().find(|l| l.name() == s.to_ascii_lowercase()).ok_or(format!("unknown lens '{s}': use auto, equidistant, equisolid, stereographic or orthographic"))
+        let s = s.to_ascii_lowercase();
+        let s = match s.as_str() {
+            "kannala-brandt" | "kb" | "poly" => "polynomial",
+            "gnomonic" | "normal" => "rectilinear",
+            o => o,
+        };
+        Lens::ALL
+            .into_iter()
+            .find(|l| l.name() == s)
+            .ok_or(format!("unknown lens '{s}': use auto, equidistant, equisolid, stereographic, orthographic, rectilinear, polynomial or brown"))
     }
 }
 
@@ -210,6 +320,8 @@ mod tests {
                 if (model == Lens::Orthographic && r >= 1.0) || (model == Lens::Equisolid && r >= 2.0) {
                     continue;
                 }
+                let model = model.with(&[0.05, -0.01]);
+                let f = Fisheye { model, ..f };
                 let (x2, y2, _) = f.pix(f.ray(x, y));
                 assert!((x2 - x).abs() < 1e-8 && (y2 - y).abs() < 1e-8, "{model:?} {x} {y} -> {x2} {y2}");
             }

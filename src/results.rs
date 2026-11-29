@@ -123,6 +123,56 @@ fn theta_lines(l: Lens, r: f64, k: f64) -> Vec<Spans> {
             vec![v("θ"), t(" = asin("), v("r"), t(" / "), v("k"), t(")")],
             vec![v("θ"), t(" = asin("), d(rs), t(" / "), d(ks), t(") = asin("), d(num(r / k, 4)), t(") = "), d(deg(th, 3))],
         ],
+        Lens::Rectilinear => vec![
+            vec![v("θ"), t(" = atan("), v("r"), t(" / "), v("k"), t(")")],
+            vec![v("θ"), t(" = atan("), d(rs), t(" / "), d(ks), t(") = atan("), d(num(r / k, 4)), t(") = "), d(deg(th, 3))],
+        ],
+        Lens::Polynomial { k1, k2 } => vec![
+            vec![v("θ"), t(" + "), v("k1"), t(" "), v("θ"), t("³ + "), v("k2"), t(" "), v("θ"), t("⁵ = "), v("r"), t(" / "), v("k"), t("   (solved for θ by Newton iteration)")],
+            vec![
+                v("θ"),
+                t(" + "),
+                d(num(k1, 5)),
+                t(" "),
+                v("θ"),
+                t("³ + "),
+                d(num(k2, 5)),
+                t(" "),
+                v("θ"),
+                t("⁵ = "),
+                d(rs),
+                t(" / "),
+                d(ks),
+                t(" = "),
+                d(num(r / k, 4)),
+                t("  →  θ = "),
+                d(deg(th, 3)),
+            ],
+        ],
+        Lens::Brown { p1, p2 } => vec![
+            vec![v("u"), t("(1 + "), v("p1"), t(" "), v("u"), t("² + "), v("p2"), t(" "), v("u"), t("⁴) = "), v("r"), t(" / "), v("k"), t(",  "), v("θ"), t(" = atan "), v("u"), t("   (u by Newton iteration)")],
+            vec![
+                v("u"),
+                t("(1 + "),
+                d(num(p1, 5)),
+                t(" "),
+                v("u"),
+                t("² + "),
+                d(num(p2, 5)),
+                t(" "),
+                v("u"),
+                t("⁴) = "),
+                d(rs),
+                t(" / "),
+                d(ks),
+                t(" = "),
+                d(num(r / k, 4)),
+                t("  →  u = "),
+                d(num(th.to_radians().tan(), 4)),
+                t(",  θ = "),
+                d(deg(th, 3)),
+            ],
+        ],
     }
 }
 
@@ -157,6 +207,14 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             ("Threshold".into(), vec![t(format!("{} of 255", x.threshold))]),
             ("Head size".into(), vec![t(format!("{} to {} px", x.area_min, x.area_max))]),
             ("Pair distance".into(), vec![t(format!("below {} px", num(x.max_dist, 0)))]),
+            (
+                "Pair step".into(),
+                vec![t(if x.motion > 0.0 {
+                    format!("{} frames: stars move a median {} px per frame; the step keeps step x motion under half the pair distance (at most 5)", x.step, num(x.motion, 2))
+                } else {
+                    format!("{} frames (given)", x.step)
+                })],
+            ),
         ]));
     }
     let nused = a.used.iter().filter(|u| **u).count();
@@ -205,7 +263,7 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
                     vec![
                         d(f.model.name()),
                         t(match (a.lens_auto, a.lenses.len() > 1) {
-                            (true, true) => " (picked by the stars from four rules)",
+                            (true, true) => " (picked by the stars from the rules below)",
                             (false, _) => " (chosen)",
                             _ => "",
                         }),
@@ -229,9 +287,16 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
                         }),
                     ],
                 ),
+                ("Rule r(θ)".into(), vec![t(f.model.formula())]),
+                ("Inverse θ(r)".into(), vec![t(f.model.inverse_formula())]),
                 ("Scale k".into(), vec![d(format!("{} px", num(f.k, 1)))]),
                 ("Field across the frame".into(), vec![d(deg(a.fov_deg().unwrap_or(0.0), 1))]),
             ])];
+            match f.model {
+                Lens::Polynomial { k1, k2 } => blocks.push(Block::Rows(vec![("Extra parameters".into(), vec![d(format!("k1 = {}, k2 = {}", num(k1, 5), num(k2, 5)))])])),
+                Lens::Brown { p1, p2 } => blocks.push(Block::Rows(vec![("Extra parameters".into(), vec![d(format!("p1 = {}, p2 = {}", num(p1, 5), num(p2, 5)))])])),
+                _ => {}
+            }
             let mut fl = vec![
                 vec![v("r"), t(" = √(("), v("x"), t(" − "), v("cx"), t(")² + ("), v("y"), t(" − "), v("cy"), t(")²)")],
                 vec![t(format!("worked example, the pole pixel ({}, {}) px:", num(a.pole_px.0, 1), num(a.pole_px.1, 1)))],
@@ -260,11 +325,11 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
                     .lenses
                     .iter()
                     .enumerate()
-                    .map(|(i, r)| vec![t(r.model.name()), t(r.model.formula()), d(format!("{} {}", num(r.median, 3), a.miss_unit)), t(if i == ch { "chosen" } else { "" })])
+                    .map(|(i, r)| vec![t(r.model.name()), t(r.model.formula()), t(r.params.to_string()), d(format!("{} {}", num(r.median, 3), a.miss_unit)), t(if i == ch { "chosen" } else { "" })])
                     .collect();
-                blocks.push(Block::Table(vec!["lens rule".into(), "r(θ)".into(), "median miss".into(), "".into()], rows, Some(ch)));
+                blocks.push(Block::Table(vec!["lens rule".into(), "r(θ)".into(), "lens parameters".into(), "median miss".into(), "".into()], rows, Some(ch)));
                 blocks.push(Block::Sentence(vec![t(if video {
-                    format!("Median miss: how far the predicted star position lands from where the star was seen 5 frames later ({px_unit}).")
+                    format!("Median miss: how far the predicted star position lands from where the star was seen {} frames later ({px_unit}). A rule with more lens parameters is picked only when each extra parameter lowers the miss by 5 %.", a.detect.map_or(5, |x| x.step))
                 } else {
                     "Median miss: how far, in degrees, the predicted streak direction turns from the measured one.".into()
                 })]));
@@ -334,20 +399,24 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             rows.push(("Pole angle from the lens axis".into(), vec![d(deg(pa, 3))]));
         }
         blocks.push(Block::Rows(rows));
-        blocks.push(Block::Formula(if equirect {
+        let nm = a.lat.not_measurable.clone();
+        let formula = Block::Formula(if equirect {
             vec![vec![v("latitude"), t(" = altitude of the pole = "), d(lat_text(e.deg, e.sign_known, 3))]]
         } else {
             vec![
                 vec![t("camera pointed straight up: "), v("latitude"), t(" = 90° − "), v("pole angle")],
                 vec![v("latitude"), t(" = 90° − "), d(deg(pa, 3)), t(" = "), d(lat_text(e.deg, e.sign_known, 3))],
             ]
-        }));
+        });
+        if nm.is_none() {
+            blocks.push(formula);
+        }
         let mut lr = vec![(
             if equirect { "Latitude from the stars".to_string() } else { "Latitude from the stars (camera pointed straight up)".to_string() },
             vec![d(lat_text(e.deg, e.sign_known, 3)), t(" ± "), d(deg(e.sd_deg, 3)), t(format!(" (1 sd, {} resamples)", e.resamples))],
         )];
         let lc = &a.lat;
-        if let Some((lo, hi)) = lc.rule_range {
+        if let Some((lo, hi)) = lc.rule_range.map(|(a, b)| if a.abs() <= b.abs() { (a, b) } else { (b, a) }) {
             lr.push((
                 "Lens-rule spread".into(),
                 vec![d(format!("{} to {}", lat_text(lo, e.sign_known, 2), lat_text(hi, e.sign_known, 2))), t(format!(" ({})", lc.rules.iter().map(|r| format!("{} {}", r.0, deg(r.1.abs(), 2))).collect::<Vec<_>>().join(", ")))],
@@ -368,11 +437,27 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             lr.push(("Difference".into(), vec![d(deg(diff.abs(), 3)), t(" = "), d(format!("{} km", num(diff.abs() * KM_PER_DEG, 1))), t(" (1° = 111.2 km)")]));
         }
         lr.push(("Zenith used".into(), vec![t(a.sky.zenith_from.clone())]));
-        blocks.push(Block::Rows(lr));
-        if !equirect {
+        if let Some(why) = &nm {
+            blocks.push(Block::Sentence(vec![d("Latitude: not measurable from this framing (the camera does not point straight up).")]));
+            blocks.push(Block::Sentence(vec![t(format!("Why: {why}."))]));
+            blocks.push(Block::Sentence(vec![t(
+                "A camera aimed at the pole gives the direction of the pole, but not its height above the horizon, unless the horizon is in view.",
+            )]));
+            if let Some(l) = a.lat_given {
+                blocks.push(Block::Rows(vec![("Latitude given".into(), vec![g(lat_text(l, true, 3))])]));
+            }
+            lr[0].0 = "If the camera pointed straight up".into();
+            details.push(Block::Rows(lr));
+        } else {
+            blocks.push(Block::Rows(lr));
+        }
+        if let Some(sw) = &a.lat.sign_warning {
+            blocks.push(Block::Sentence(vec![d(sw.clone())]));
+        }
+        if !equirect && nm.is_none() {
             blocks.push(Block::Sentence(vec![t("Assumes the camera points straight up. A tilt of t degrees moves the latitude by up to t degrees. The ± covers resampling of the pairs only.")]));
         }
-        if let Some(wn) = &lc.warning {
+        if let (Some(wn), None) = (&lc.warning, &nm) {
             blocks.push(Block::Sentence(vec![d(wn.clone())]));
         }
         details.push(Block::Rows(vec![
@@ -475,7 +560,9 @@ pub fn verdict(a: &Analysis) -> Spans {
         vec![t("The trail slope is closer to the drifting sky than to the fixed sky. ")]
     };
     o.extend([t("Slope "), m(format!("{}°/°", num(r, 4))), t(" against "), (format!("{}°/°", num(f, 4)), Src::Fixed), t(" for the fixed sky and "), (format!("{}°/°", num(dr, 4)), Src::Drift), t(" for the drifting sky.")]);
-    if let Some(wn) = &a.lat.warning {
+    if a.lat.not_measurable.is_some() {
+        o.extend([t(" "), d("Latitude: not measurable from this framing.")]);
+    } else if let Some(wn) = &a.lat.warning {
         o.extend([t(" "), d(wn.clone())]);
     }
     if let Some(gt) = &a.gaps {

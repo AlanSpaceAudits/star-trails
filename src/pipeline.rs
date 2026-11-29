@@ -2,7 +2,7 @@
 
 use crate::camera::{angle, Cam, Equirect, Fisheye, Lens};
 use serde::Serialize;
-use crate::imgproc::{histogram, load_gray, load_rgb};
+use crate::imgproc::{histogram, load_gray_m, load_rgb_m};
 use crate::photo::{self, PhotoFit};
 use crate::sky::{self, LatEstimate, Sky};
 use crate::slope::{self, SlopeTest};
@@ -49,7 +49,8 @@ pub struct Opts {
     pub kind: Option<Kind>,
     pub lat: Option<f64>,
     pub size: (usize, usize),
-    pub step: usize,
+    /// Frame gap of the head pairs; None: the largest gap up to 5 that the star motion allows.
+    pub step: Option<usize>,
     /// Photo, fisheye: lens field across the shorter side of the frame (degrees) and lens centre (pixels).
     pub fov: Option<f64>,
     pub center: Option<(f64, f64)>,
@@ -65,12 +66,14 @@ pub struct Opts {
     pub center_on_circle: bool,
     /// Seconds between frames: holds the turn per frame at 360 deg x interval / 86,164.1 s.
     pub interval: Option<f64>,
+    /// Flip every frame left to right before anything else.
+    pub mirrored: bool,
     pub credit: String,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: 5, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, interval: None, mirrored: false, credit: String::new() }
     }
 }
 
@@ -78,6 +81,8 @@ impl Default for Opts {
 #[derive(Clone, Debug, Serialize)]
 pub struct LensRow {
     pub model: Lens,
+    /// Lens parameters fitted: centre (2), scale and the rule's extras.
+    pub params: usize,
     pub median: f64,
     pub p75: f64,
     pub p90: f64,
@@ -160,6 +165,7 @@ pub struct Analysis {
     pub outside_heads: usize,
     pub center_on_circle: bool,
     pub lat: LatChecks,
+    pub mirrored: bool,
 }
 
 /// Other latitudes from the same footage, to show how firmly the footage fixes it.
@@ -177,6 +183,10 @@ pub struct LatChecks {
     pub interval_s: Option<f64>,
     /// Shown when the footage does not pin the lens down.
     pub warning: Option<String>,
+    /// Why the latitude cannot be read from this framing; None when it can.
+    pub not_measurable: Option<String>,
+    /// Shown when the typed latitude and the sense of rotation disagree.
+    pub sign_warning: Option<String>,
 }
 
 /// Where the trails of the trail views and the slope test come from.
@@ -330,11 +340,11 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut lat_checks = LatChecks::default();
     let fish_row = |l: Lens, c: &Fisheye, s: crate::camera::V3, med: f64, p75: f64, p90: f64, by: Vec<Option<f64>>| {
         let pole = if s[2] >= 0.0 { s } else { crate::camera::scale(s, -1.0) };
-        LensRow { model: l, median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
+        LensRow { model: l, params: 3 + l.extra(), median: med, p75, p90, cx: c.cx, cy: c.cy, k: c.k, fov_deg: c.fov_deg(w.min(h)), pole_from_axis_deg: angle(pole, [0.0, 0.0, 1.0]).to_degrees(), by_radius: by }
     };
     let (cam, s, turn) = if kind == Kind::Photo {
         progress("photo: fitting the pole to the streak directions", 0.1);
-        let (_, _, gray_last) = load_gray(&last)?;
+        let (_, _, gray_last) = load_gray_m(&last, o.mirrored)?;
         let eq = is_equirect(w, h);
         let (fits, best) = photo::fit(&gray_last, w, h, eq, o.center, o.fov, o.lens)?;
         if !eq {
@@ -354,10 +364,10 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         if equirect && !is_equirect(w, h) {
             notes.push(format!("The frames are {w} x {h}; a 360 frame is normally twice as wide as it is high."));
         }
-        let d = Detect::for_frames(w, h, equirect, o.step.max(1));
+        let mut d = Detect::for_frames(w, h, equirect, o.step.unwrap_or(5).max(1));
         let (dw, dh) = (w / d.factor, h / d.factor);
         let n = frames.len();
-        let sc = track::scan(&frames, &d, &track::ScanOpts { masks: o.masks.clone(), circle: !equirect }, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
+        let sc = track::scan(&frames, &d, &track::ScanOpts { masks: o.masks.clone(), circle: !equirect, mirror: o.mirrored }, &|f| progress(&format!("heads: frame differences ({n} frames)"), 0.05 + 0.45 * f))?;
         for &i in &sc.dropped {
             used[i] = false;
         }
@@ -374,6 +384,16 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         stack_gray = Some((sc.stack.clone(), sc.w, sc.h));
         view_frame = sc.last_used;
         heads_total = sc.heads.iter().map(|v| v.len()).sum();
+        if o.step.is_none() {
+            // keep the step times the median motion of a star per frame under half the pair distance
+            let p1 = track::pairs(&sc.heads, &Detect { step: 1, ..d });
+            let mv: Vec<f64> = p1.iter().map(|q| (q[2] - q[0]).hypot(q[3] - q[1])).collect();
+            if mv.len() > 100 {
+                let med = crate::imgproc::percentile(&mv, 50.0).max(1e-3);
+                d.motion = med;
+                d.step = ((0.5 * d.max_dist / med).floor() as usize).clamp(1, 5);
+            }
+        }
         let pr = track::pairs(&sc.heads, &d);
         let fd = d.factor as f64;
         let (t, model) = if equirect {
@@ -434,7 +454,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             }
         );
         let r = (full, t.s, Some(t.a));
-        gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side));
+        gap_input = Some((model, t.q.clone(), t.cam, t.a.abs() / d.step as f64, d.side, d.step));
         masked_heads = sc.masked_heads;
         static_heads = sc.static_heads;
         heads = sc.heads;
@@ -442,8 +462,16 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         track = Some(t);
         r
     };
+    // edge of the covered sky: the image circle, the frame corners for a wide frame, else half the shorter side
     let lim = match cam {
-        Cam::Fisheye(f) => f.theta_at(w.min(h) as f64 / 2.0).min(std::f64::consts::PI),
+        Cam::Fisheye(f) => {
+            let r = match (circle_full, w.max(h) as f64 / w.min(h) as f64 > 1.2) {
+                (Some(c), _) => c.r,
+                (None, true) => [(0.0, 0.0), (w as f64, 0.0), (0.0, h as f64), (w as f64, h as f64)].iter().map(|p| (p.0 - f.cx).hypot(p.1 - f.cy)).fold(0.0, f64::max),
+                (None, false) => w.min(h) as f64 / 2.0,
+            };
+            f.theta_at(r).min(f.model.max_theta()).min(std::f64::consts::PI)
+        }
         Cam::Equirect(_) => std::f64::consts::PI,
     };
     let mut sky = Sky::new(&cam, s, turn, o.lat, lim);
@@ -470,23 +498,49 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
             _ => 0.0,
         };
         if spread_rules > 1.0 || spread_centre > 1.0 {
-            let (lo, hi) = (all.iter().cloned().fold(f64::INFINITY, f64::min), all.iter().cloned().fold(f64::NEG_INFINITY, f64::max));
+            let (lo, hi) = (all.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min) * sign, all.iter().map(|v| v.abs()).fold(f64::NEG_INFINITY, f64::max) * sign);
             let f = |v: f64| format!("{:.1}° {}", v.abs(), if v < 0.0 { "S" } else { "N" });
             lat_checks.warning = Some(format!("The footage does not pin the lens down; the latitude range is {} to {}.", f(lo), f(hi)));
         }
     }
     if let (Some(l), Some(south)) = (o.lat, sky.south) {
         if turn.is_some() && (l < 0.0) != south {
-            notes.push(format!(
-                "The sense of rotation shows the {} celestial pole, but the latitude given is {}.",
+            lat_checks.sign_warning = Some(format!(
+                "The sense of rotation shows the {} celestial pole, but the latitude given is {}: the footage may be mirrored, or the latitude sign is wrong.",
                 if south { "south" } else { "north" },
                 if l < 0.0 { "south" } else { "north" }
             ));
         }
     }
+    // latitude = 90 deg - pole angle needs the lens axis on the zenith: say when this framing cannot give it
+    if let Cam::Fisheye(f) = cam {
+        let field = f.fov_deg(w.min(h));
+        let mut why = vec![];
+        if matches!(f.model, Lens::Rectilinear | Lens::Brown { .. }) {
+            why.push(format!("the {} lens rule cannot reach the horizon", f.model.name()));
+        } else if field < 120.0 {
+            why.push(format!("the field across the frame is {field:.0}°, under 120°"));
+        }
+        let (px, py, _) = f.pix(sky.pole);
+        let edge = 0.05 * w.min(h) as f64;
+        if px < edge || py < edge || px > w as f64 - edge || py > h as f64 - edge {
+            why.push("the pole lies at the edge of the frame".to_string());
+        }
+        let rule_spread = lat_checks.rule_range.map_or(0.0, |(a, b)| b - a);
+        let centre_spread = match (lat_checks.center_held, lat_checks.center_free) {
+            (Some(a), Some(b)) => (a - b).abs(),
+            _ => 0.0,
+        };
+        if rule_spread > 3.0 || centre_spread > 3.0 {
+            why.push("the lens rules or the two centre fits give latitudes more than 3° apart".to_string());
+        }
+        if !why.is_empty() {
+            lat_checks.not_measurable = Some(why.join("; "));
+        }
+    }
     // turn per frame about the visible pole: the hour angle of the control stars grows by this much per frame
     let pole_turn = |a: f64, step: f64| a / step * crate::camera::dot(s, sky.pole).signum();
-    let gaps = gap_input.map(|(model, q, dcam, rate, side)| {
+    let gaps = gap_input.map(|(model, q, dcam, rate, side, step)| {
         progress("rotation test: long frame gaps", 0.6);
         let nfr = frames.len();
         let mut g: Vec<usize> = [5usize, 30, 90].iter().map(|&g| if nfr >= 231 { g } else { ((g as f64 * nfr as f64 / 231.0).round() as usize).max(1) }).collect();
@@ -494,7 +548,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         g.retain(|&x| x + 3 < nfr);
         let radius = 40.0 * side / 2048.0;
         let dsky = Sky::new(&dcam, s, turn, o.lat, lim);
-        let om = pole_turn(q[q.len() - 1], o.step.max(1) as f64);
+        let om = pole_turn(q[q.len() - 1], step as f64);
         let run = |heads: &[Vec<(f64, f64)>]| -> Vec<Option<GapResult>> { g.par_iter().map(|&x| track::gap_test(heads, model, &q, rate, x, radius)).collect() };
         let fixed_h = slope::track_heads(&dcam, &dsky, om, nfr, 0.0);
         let drift_h = slope::track_heads(&dcam, &dsky, om, nfr, slope::DRIFT);
@@ -519,7 +573,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         }
         _ => {
             let p = &frames[view_frame];
-            (load_rgb(p)?, load_gray(p)?.2, cam)
+            (load_rgb_m(p, o.mirrored)?, load_gray_m(p, o.mirrored)?.2, cam)
         }
     };
     let (sw, sh) = (src_img.width() as usize, src_img.height() as usize);
@@ -531,7 +585,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         let u: Vec<usize> = (0..frames.len()).filter(|&i| used[i]).collect();
         view_frame = u[u.len() / 2];
     }
-    let input_img = if built { load_rgb(&frames[view_frame])? } else { src_img.clone() };
+    let input_img = if built { load_rgb_m(&frames[view_frame], o.mirrored)? } else { src_img.clone() };
     let mut input_circles = input_img.clone();
     sky::circles_input(&mut input_circles, &cam, &sky);
     let mut pano_circles = pano.clone();
@@ -552,7 +606,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     progress("slope test: real trails and the two control skies", 0.85);
     let (om, nfr, sim_note) = match &track {
         Some(t) => {
-            let om = pole_turn(t.a, o.step.max(1) as f64);
+            let om = pole_turn(t.a, detect.map_or(5, |d| d.step) as f64);
             (om, frames.len(), format!("turning rate from the fit: {:.6} rad per frame over {} frames", om.abs(), frames.len()))
         }
         None => (30f64.to_radians() / 230.0, 230, "a photo has no turning rate: the control tracks span 30 deg of hour angle in 230 steps".to_string()),
@@ -619,6 +673,7 @@ pub fn analyze(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
         outside_heads,
         center_on_circle: o.center_on_circle,
         lat: lat_checks,
+        mirrored: o.mirrored,
     })
 }
 
