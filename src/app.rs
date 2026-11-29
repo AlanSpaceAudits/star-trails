@@ -72,6 +72,8 @@ struct App {
     dec_top: String,
     masks: String,
     frame_range: String,
+    frame_step: String,
+    work_dir: String,
     interval: String,
     center_on_circle: bool,
     mirrored: bool,
@@ -122,6 +124,8 @@ impl Default for App {
             dec_top: String::new(),
             masks: String::new(),
             frame_range: String::new(),
+            frame_step: String::new(),
+            work_dir: settings_load("work_dir").unwrap_or_default(),
             interval: String::new(),
             center_on_circle: false,
             mirrored: false,
@@ -216,6 +220,8 @@ impl App {
             dec_top: num(&self.dec_top, "top declination")?,
             masks: star_trails::pipeline::parse_masks(&self.masks)?,
             frames: star_trails::pipeline::parse_range(&self.frame_range)?,
+            frame_step: if self.frame_step.trim().is_empty() { 1 } else { self.frame_step.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("frame step: a whole number from 1")? },
+            work_dir: (!self.work_dir.trim().is_empty()).then(|| PathBuf::from(self.work_dir.trim())),
             center_on_circle: self.center_on_circle,
             mirrored: self.mirrored,
             pole: self.pole,
@@ -240,6 +246,7 @@ impl App {
         if self.busy {
             return;
         }
+        settings_save("work_dir", self.work_dir.trim());
         let o = match self.opts() {
             Ok(o) => o,
             Err(e) => {
@@ -456,6 +463,8 @@ impl App {
             field(ui, "Top declination (deg)", &mut self.dec_top, "blank: top of the covered sky");
             field(ui, "Masks x,y,w,h", &mut self.masks, "regions to ignore, ';' between; blank: none");
             field(ui, "Frames", &mut self.frame_range, "first..last, e.g. 10..300; blank: all");
+            field(ui, "Frame step", &mut self.frame_step, "use every Nth frame; blank: every frame");
+            field(ui, "Work folder", &mut self.work_dir, "video frames are unpacked here; blank: system temp");
             field(ui, "Interval (s)", &mut self.interval, "seconds between frames; blank: turn from the fit");
             ui.label("Lens centre");
             ui.checkbox(&mut self.center_on_circle, "hold on the image circle");
@@ -912,4 +921,25 @@ mod tests {
             h.render().unwrap().save(dir.join(name)).unwrap();
         }
     }
+}
+
+/// Settings kept between sessions: a small JSON file in the user's config folder.
+fn settings_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("APPDATA").map(PathBuf::from)).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("star-trails").join("settings.json"))
+}
+
+fn settings_load(key: &str) -> Option<String> {
+    let j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(settings_path()?).ok()?).ok()?;
+    j[key].as_str().map(|s| s.to_string())
+}
+
+fn settings_save(key: &str, value: &str) {
+    let Some(p) = settings_path() else { return };
+    let mut j: serde_json::Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
+    j[key] = serde_json::Value::String(value.to_string());
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&p, serde_json::to_string_pretty(&j).unwrap_or_default());
 }

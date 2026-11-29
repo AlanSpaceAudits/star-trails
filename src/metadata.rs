@@ -294,7 +294,7 @@ pub fn median_interval(t: &[Option<f64>]) -> Option<f64> {
 /// OCR of image regions with the tesseract command; None when it is not installed.
 pub fn ocr(img: &image::RgbImage, boxes: &[[u32; 4]]) -> Option<Vec<(String, String)>> {
     Command::new("tesseract").arg("--version").output().ok()?;
-    let dir = std::env::temp_dir().join(format!("star-trails-ocr-{}", std::process::id()));
+    let dir = crate::pipeline::work_dir().join(format!("star-trails-ocr-{}", std::process::id()));
     std::fs::create_dir_all(&dir).ok()?;
     let mut out = vec![];
     for (i, b) in boxes.iter().enumerate() {

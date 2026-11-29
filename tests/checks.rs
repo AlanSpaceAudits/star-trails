@@ -276,3 +276,23 @@ fn per_track_pole_outweighs_soft_gates_only() {
     assert!(!track_pole_releases(&field, Some(&tp(0.05, 0.7)), 0.3, 0.05, 103.0, None)); // up not checked
     assert!(!track_pole_releases(&field, Some(&tp(0.05, 0.7)), 0.3, 0.05, 103.0, Some(8.7))); // may not point up
 }
+
+#[test]
+fn work_folder_space_and_stale_cleanup() {
+    use star_trails::pipeline::{cleanup_stale, space_check};
+    let d = std::path::Path::new("/some/work");
+    let e = space_check(12_000_000_000, Some(4_000_000_000), d).unwrap_err();
+    assert!(e.starts_with("Needs about 12.0 GB in /some/work, 4.0 GB free."), "{e}");
+    assert!(space_check(1_000, Some(4_000), d).is_ok() && space_check(1_000, None, d).is_ok());
+    // a leftover folder of a process that no longer runs goes; the folder of this process stays
+    let root = std::env::temp_dir().join(format!("st_stale_{}", std::process::id()));
+    let gone = root.join("star-trails-4000000-17");
+    let mine = root.join(format!("star-trails-{}-17", std::process::id()));
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::create_dir_all(&mine).unwrap();
+    cleanup_stale(&root);
+    if std::path::Path::new("/proc/self").exists() {
+        assert!(!gone.exists() && mine.exists());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}

@@ -8,6 +8,8 @@ All releases of Star Trails. Dates are UTC.
   and the camera is seen to point up (edge of the sky with trails measured all round, amplitude at most 5°), a field under 120°,
   a spread of the method choices up to 5° or a resampling spread up to 1.5° no longer hold the latitude back.
   A per-track pole more than 1° from the rotation-fit pole holds the latitude back whatever else passes.
+- Work folder for the unpacked frames (`--work-dir`, window field remembered between sessions), a check of the free space before unpacking,
+  frames always deleted at the end (`--keep-frames` keeps them), leftover folders of ended runs removed at start; `--frame-step N` (window: "Frame step").
 - README complete for every feature, with screenshots of every tab at 2x; this changelog.
 
 ## v0.2.6 (2026-11-29)

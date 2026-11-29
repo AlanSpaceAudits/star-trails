@@ -15,7 +15,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--no-mirror-check] [--pole north|south] [--batch] [--sphere-video] [--altaz-map] [--lens-from RESULTS.json]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--no-mirror-check] [--work-dir DIR] [--frame-step N] [--keep-frames] [--pole north|south] [--batch] [--sphere-video] [--altaz-map] [--lens-from RESULTS.json]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                              [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
@@ -38,6 +38,8 @@ Usage:
   --height: camera height above a sea or flat-plain horizon in metres (horizon dip 1.76 arcmin x sqrt(h)).
   --details: also print the technical extras of each section.
   --mirrored: the footage is mirrored left to right; flip every frame first.
+  --work-dir DIR: unpack the video frames here (blank: the system temp folder). The room needed is checked first.
+  --frame-step N: use every Nth frame (only those are unpacked). --keep-frames: keep the unpacked frames afterwards.
   --sphere-video: also write NAME_sky_sphere.mp4: the trail stack painted on a sphere about the observer, a slow
      look-around from the inside (20 s), then the sphere from the outside (4 s), with the axis and the circles.
   --no-mirror-check: skip the mirror check. By default the pattern of the bright stars is compared with a catalogue
@@ -115,6 +117,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                     from_mount = true;
                 } else if x == "--mirrored" {
                     o.mirrored = true;
+                } else if x == "--keep-frames" {
+                    o.keep_frames = true;
                 } else if x == "--no-mirror-check" {
                     o.mirror_check = false;
                 } else if x == "--with-checks" {
@@ -136,6 +140,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                     match k.as_str() {
                         "kind" => o.kind = Some(v.parse::<Kind>()?),
                         "lat" => o.lat = Some(num(&v)?),
+                        "work-dir" => o.work_dir = Some(PathBuf::from(v)),
+                        "frame-step" => o.frame_step = v.trim().parse::<usize>().ok().filter(|s| *s >= 1).ok_or("--frame-step: a whole number from 1")?,
                         "lens-from" => o.lens_from = Some(PathBuf::from(v)),
                         "lon" => o.lon = Some(num(&v)?),
                         "time" => o.time = Some(v),

@@ -660,6 +660,8 @@ star-trails analyze INPUT [--kind fisheye|equirect|photo|panorama] [--pole north
 | `--size` | Size of the 360 frame and the declination layout. Default `3200x1600`. |
 | `--step` | Frame gap of the head pairs. Default: the largest gap up to 5 with gap x (median star motion per frame) under half the pair distance. |
 | `--lens` | Lens rule: `equidistant`, `equisolid`, `stereographic`, `orthographic`, `rectilinear`, `polynomial` or `brown`. Default `auto` (see Camera models). |
+| `--work-dir` | Folder where the frames of a video are unpacked (window: "Work folder", remembered between sessions). Blank: the system temp folder. Before unpacking, the room needed (frames × width × height × about 1.5 bytes) is compared with the free space; when it is short the run stops with "Needs about X GB in FOLDER, Y GB free" and nothing is written. The frames are deleted when the run ends (`--keep-frames` keeps them); leftover folders of runs that ended without cleaning up are removed at the next start. |
+| `--frame-step` | Use every Nth frame (window: "Frame step"). With a video only those frames are unpacked; the interval is multiplied by N. |
 | `--mirrored` | The footage is mirrored left to right (some all-sky cameras save the sky as seen from below). Every frame is flipped first. |
 | `--video-size` | Largest size of the videos the app writes (playback with `--video`, mount views, side by sides). Default `1920x1080`: frames are scaled down only, with the aspect ratio kept; a side by side fits 1920 px wide. The analysis always uses the full input resolution. Works with every command. |
 | `--pole` | One photo: `north` or `south`, the celestial pole in view. A photo has no sense of rotation, so without it the pole is not named; `--lat` never names it. |

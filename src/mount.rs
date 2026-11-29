@@ -817,7 +817,7 @@ pub fn decode(file: &Path, dir: &Path, max_w: usize) -> Result<Vec<PathBuf>, Str
 }
 
 fn tmp_dir(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("star-trails-{tag}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())))
+    crate::pipeline::work_dir().join(format!("star-trails-{tag}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())))
 }
 
 /// Frames of the input (decoded when it is a video) and the folder to delete afterwards.

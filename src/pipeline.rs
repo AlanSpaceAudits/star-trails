@@ -80,6 +80,11 @@ pub struct Opts {
     pub interval: Option<f64>,
     /// Flip every frame left to right before anything else.
     pub mirrored: bool,
+    /// Where video frames are unpacked (blank: the system temp folder), whether they stay afterwards, and the frame
+    /// step (use every Nth frame).
+    pub work_dir: Option<PathBuf>,
+    pub keep_frames: bool,
+    pub frame_step: usize,
     /// Report whether the footage looks mirrored, from the pattern of the bright stars (on by default; changes nothing).
     pub mirror_check: bool,
     /// Outside sources as independent checks (metadata, OCR, lens database); false: the footage alone.
@@ -101,7 +106,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, lon: None, time: None, lens_from: None, pole: None, interval: None, mirrored: false, mirror_check: true, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
+        Opts { kind: None, lat: None, size: (3200, 1600), step: None, fov: None, center: None, lens: None, dec_top: None, masks: vec![], frames: None, center_on_circle: false, lon: None, time: None, lens_from: None, pole: None, interval: None, mirrored: false, mirror_check: true, work_dir: None, keep_frames: false, frame_step: 1, height: None, with_checks: false, ocr: false, lensfun: None, allsky_csv: None, camera: None, lens_name: None, focal: None, lens_from_db: false, interval_from_metadata: false, identify: false, credit: String::new() }
     }
 }
 
@@ -342,9 +347,21 @@ pub fn folder_frames(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(v)
 }
 
-/// Frames of a video file, written by ffmpeg into a temporary folder.
-fn video_frames(file: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> {
+/// Frames of a video file, written by ffmpeg into a temporary folder. `select`: frames a..b (1-based) and every
+/// `step`th of them, picked by ffmpeg so the others are never written. The room needed (about 1.5 bytes per pixel and
+/// frame as PNG) is checked against the free space first.
+fn video_frames(file: &Path, tmp: &Path, select: Option<(usize, usize)>, step: usize) -> Result<Vec<PathBuf>, String> {
+    if let Some((w, h, n)) = video_size(file) {
+        let (a, b) = select.map_or((1, n as usize), |(a, b)| (a.max(1), b.min(n as usize)));
+        let count = (b.saturating_sub(a) + 1).div_ceil(step.max(1)) as u64;
+        let parent = tmp.parent().unwrap_or(tmp);
+        space_check(count * w * h * 3 / 2, free_bytes(parent), parent)?;
+    }
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
+    let filter = (select.is_some() || step > 1).then(|| {
+        let (a, b) = select.unwrap_or((1, usize::MAX / 2));
+        format!("select='between(n\\,{}\\,{})*not(mod(n-{}\\,{}))'", a.max(1) - 1, b.max(1) - 1, a.max(1) - 1, step.max(1))
+    });
     // -fps_mode needs ffmpeg 5.1 or newer; older builds take -vsync
     let mut last = String::new();
     for sync in [["-fps_mode", "passthrough"], ["-vsync", "0"]] {
@@ -352,6 +369,7 @@ fn video_frames(file: &Path, tmp: &Path) -> Result<Vec<PathBuf>, String> {
             .args(["-v", "error", "-nostdin", "-y", "-i"])
             .arg(file)
             .args(sync)
+            .args(filter.iter().flat_map(|f| ["-vf".to_string(), f.clone()]))
             .arg(tmp.join("%06d.png"))
             .output()
             .map_err(|_| "ffmpeg was not found. Install ffmpeg and put it on the PATH, or give a folder of frames instead of the video.".to_string())?;
@@ -382,8 +400,85 @@ fn is_equirect(w: usize, h: usize) -> bool {
 pub struct TempDir(pub PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !KEEP_FRAMES.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
+}
+
+static WORK_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// --keep-frames: the unpacked frames stay on disk after the run.
+pub static KEEP_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Where video frames are unpacked (--work-dir; blank: the system temp folder).
+pub fn set_work_dir(p: Option<PathBuf>) {
+    *WORK_DIR.lock().unwrap() = p.filter(|p| !p.as_os_str().is_empty());
+}
+pub fn work_dir() -> PathBuf {
+    WORK_DIR.lock().unwrap().clone().unwrap_or_else(std::env::temp_dir)
+}
+
+/// Free bytes on the file system of `dir` (POSIX `df`); None when it cannot be read. STAR_TRAILS_FREE_BYTES overrides
+/// it (tests).
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    if let Some(v) = std::env::var("STAR_TRAILS_FREE_BYTES").ok().and_then(|v| v.parse().ok()) {
+        return Some(v);
+    }
+    let out = Command::new("df").args(["-Pk"]).arg(dir).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let kb: u64 = text.lines().nth(1)?.split_whitespace().nth(3)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// Stops before unpacking when the work folder lacks room: `need` bytes against `free`.
+pub fn space_check(need: u64, free: Option<u64>, dir: &Path) -> Result<(), String> {
+    let gb = |b: u64| b as f64 / 1e9;
+    match free {
+        Some(f) if need > f => Err(format!(
+            "Needs about {:.1} GB in {}, {:.1} GB free. Pick another work folder (--work-dir), use Frames A..B, or a frame step (--frame-step).",
+            gb(need),
+            dir.display(),
+            gb(f)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Removes leftover star-trails-<pid>-... folders in `dir` whose process no longer runs (Linux: /proc).
+pub fn cleanup_stale(dir: &Path) {
+    if !Path::new("/proc/self").exists() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(rest) = name.strip_prefix("star-trails-") else { continue };
+        // the process id is the first all-digit part of the name
+        let Some(pid) = rest.split('-').find(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+    }
+}
+
+/// Width, height and frame count of a video (ffprobe), when it can be read.
+pub fn video_size(file: &Path) -> Option<(u64, u64, u64)> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,r_frame_rate,duration:format=duration", "-of", "json"])
+        .arg(file)
+        .output()
+        .ok()?;
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let s = &j["streams"][0];
+    let (w, h) = (s["width"].as_u64()?, s["height"].as_u64()?);
+    let n = s["nb_frames"].as_str().and_then(|v| v.parse::<u64>().ok()).or_else(|| {
+        let d: f64 = s["duration"].as_str().or(j["format"]["duration"].as_str())?.parse().ok()?;
+        let r = s["r_frame_rate"].as_str()?;
+        let (a, b) = r.split_once('/')?;
+        Some((d * a.parse::<f64>().ok()? / b.parse::<f64>().ok()?).round() as u64)
+    })?;
+    Some((w, h, n))
 }
 
 pub type Progress<'a> = &'a (dyn Fn(&str, f32) + Sync);
@@ -787,19 +882,27 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let mut notes = vec![];
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("star_trails").to_string();
     let mut tmp = None;
+    set_work_dir(o.work_dir.clone());
+    KEEP_FRAMES.store(o.keep_frames, std::sync::atomic::Ordering::Relaxed);
+    cleanup_stale(&work_dir());
+    cleanup_stale(&std::env::temp_dir());
+    let mut pre_selected = false;
     let (all_frames, single) = if input.is_dir() {
         (folder_frames(input)?, false)
     } else if input.is_file() && IMAGE_EXT.contains(&ext_of(input).as_str()) {
         (vec![input.to_path_buf()], true)
     } else if input.is_file() {
         progress("ffmpeg: reading the video frames", 0.0);
-        let t = std::env::temp_dir().join(format!("star-trails-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
+        let t = work_dir().join(format!("star-trails-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())));
         tmp = Some(std::sync::Arc::new(TempDir(t.clone())));
-        (video_frames(input, &t)?, false)
+        pre_selected = o.frames.is_some() || o.frame_step > 1;
+        (video_frames(input, &t, o.frames, o.frame_step)?, false)
     } else {
         return Err(format!("{}: not found", input.display()));
     };
     let (frames, range_note) = match o.frames {
+        Some((a, b)) if pre_selected => (all_frames, Some(format!("frames {a} to {b}{}", if o.frame_step > 1 { format!(", every {}th", o.frame_step) } else { String::new() }))),
+        None if pre_selected => (all_frames, Some(format!("every {}th frame", o.frame_step))),
         Some((a, b)) => {
             let n = all_frames.len();
             let (a, b) = (a.max(1), b.min(n));
@@ -821,6 +924,10 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     o.validate()?;
     let metadata = o.with_checks.then(|| crate::metadata::read(input, &frames));
     let mut o = o.clone();
+    // with every Nth frame used, the time between used frames is N times the interval
+    if o.frame_step > 1 {
+        o.interval = o.interval.map(|t| t * o.frame_step as f64);
+    }
     if o.interval_from_metadata && o.interval.is_none() {
         o.interval = metadata.as_ref().and_then(|m| m.interval_s.as_ref().map(|i| i.0));
         if o.interval.is_none() {
@@ -830,7 +937,7 @@ fn analyze_fit(input: &Path, o: &Opts, progress: Progress) -> Result<Analysis, S
     let o = &o;
     let lens_db = o.with_checks.then(|| {
         let mut db = crate::lensdb::LensDb::default();
-        let tmp = std::env::temp_dir().join(format!("star-trails-allsky-{}.csv", std::process::id()));
+        let tmp = work_dir().join(format!("star-trails-allsky-{}.csv", std::process::id()));
         if std::fs::write(&tmp, ALLSKY_CSV).is_ok() {
             let _ = db.read_allsky(&tmp);
             let _ = std::fs::remove_file(&tmp);
