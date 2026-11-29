@@ -433,14 +433,22 @@ pub fn software_mount(a: &Analysis, progress: &(dyn Fn(&str, f32) + Sync)) -> Re
         progress("software mount: turn that freezes the stars", 0.05 + 0.6 * k as f32 / n0 as f32);
     }
     let b0 = scan.iter().cloned().min_by(|x, y| x.1.total_cmp(&y.1)).unwrap().0;
-    for k in -4i32..=4 {
+    for k in [-3i32, -2, -1, 1, 2, 3] {
         let r = b0 + fit * 0.0025 * k as f64;
-        if k != 0 {
-            scan.push((r, lit_share(&stack(r, every))));
-        }
+        scan.push((r, lit_share(&stack(r, every))));
     }
     scan.sort_by(|x, y| x.0.total_cmp(&y.0));
-    let best = scan.iter().cloned().min_by(|x, y| x.1.total_cmp(&y.1)).unwrap().0;
+    // vertex of the parabola through the lowest point and its two fine neighbours
+    let fine: Vec<(f64, f64)> = scan.iter().cloned().filter(|p| ((p.0 - b0) / (fit * 0.0025)).abs() < 3.5).collect();
+    let m = (0..fine.len()).min_by(|&i, &j| fine[i].1.total_cmp(&fine[j].1)).unwrap();
+    let mut best = fine[m].0;
+    if m > 0 && m + 1 < fine.len() {
+        let (y0, y1, y2) = (fine[m - 1].1, fine[m].1, fine[m + 1].1);
+        let den = y0 - 2.0 * y1 + y2;
+        if den > 0.0 {
+            best += fit * 0.0025 * (y0 - y2) / (2.0 * den);
+        }
+    }
     progress("software mount: stacks", 0.7);
     let stat = |turn: f64, st: &[u8]| StackStat { turn, lit: lit_share(st), sharp: sharpness(st, gw, gh) };
     let sf = stack(0.0, 1);
@@ -979,8 +987,20 @@ pub fn convert(frames: &[PathBuf], tr: &Tracks, first: usize, last: usize, mo: &
     })
 }
 
-/// Writes the converted frames as PNG files, and their trail stack (maximum of the high-pass of every frame).
-pub fn write_frames(t: &Turned, dir: &Path, progress: &(dyn Fn(&str, f32) + Sync)) -> Result<(Vec<PathBuf>, RgbImage), String> {
+/// Frame step for the trail analysis of a fixed view: only for very slow footage, so that a star 30° or more from
+/// the pole moves at least about 0.5 px between the frames compared (the analysis also picks its own pair step).
+pub fn analysis_every(fit: &MountFit) -> usize {
+    let px = fit.rate_deg.to_radians() * fit.k_px * 0.5;
+    let n = fit.last + 1 - fit.first;
+    if px <= 0.0 {
+        return 1;
+    }
+    ((0.5 / px).round() as usize).clamp(1, (n / 40).max(1))
+}
+
+/// Writes every `every`-th converted frame as a PNG file, and the trail stack of all of them (maximum of the
+/// high-pass of every frame).
+pub fn write_frames(t: &Turned, dir: &Path, every: usize, progress: &(dyn Fn(&str, f32) + Sync)) -> Result<(Vec<PathBuf>, RgbImage), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let (w, h) = (t.w, t.h);
     let rays = t.rays(w, h);
@@ -989,20 +1009,23 @@ pub fn write_frames(t: &Turned, dir: &Path, progress: &(dyn Fn(&str, f32) + Sync
     let mut acc = vec![0u8; w * h];
     let r = ((6.0 * w.min(h) as f64 / 1024.0).round() as usize).max(2);
     for (ci, chunk) in list.chunks(16).enumerate() {
-        let got: Vec<(PathBuf, Vec<u8>)> = chunk
+        let got: Vec<(Option<PathBuf>, Vec<u8>)> = chunk
             .par_iter()
             .enumerate()
             .map(|(k, &i)| {
                 let im = t.render(&rays, w, h, i)?.1;
-                let p = dir.join(format!("{:06}.png", ci * 16 + k + 1));
-                im.save(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let n = ci * 16 + k;
+                let p = (n % every.max(1) == 0).then(|| dir.join(format!("{:06}.png", n + 1)));
+                if let Some(p) = &p {
+                    im.save(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
                 let g: Vec<u8> = im.as_raw().chunks(3).map(|c| ((c[0] as u32 * 77 + c[1] as u32 * 150 + c[2] as u32 * 29) >> 8) as u8).collect();
                 Ok((p, crate::track::highpass(&g, w, h, r)))
             })
             .collect::<Result<_, String>>()?;
         for (p, hp) in got {
             acc.iter_mut().zip(&hp).for_each(|(a, b)| *a = (*a).max(*b));
-            out.push(p);
+            out.extend(p);
         }
         progress("mount: writing the fixed view", (ci * 16) as f32 / list.len().max(1) as f32);
     }
@@ -1053,10 +1076,17 @@ pub fn from_mount(input: &Path, o: &Opts, mo: &MountOpts, progress: &(dyn Fn(&st
     t.keep.extend(keep.iter().cloned());
     let out_dir = tmp_dir("fixed");
     let guard = Arc::new(TempDir(out_dir.clone()));
-    let (_, stack) = write_frames(t, &out_dir, progress)?;
+    let every = analysis_every(&fit);
+    let t = fit.turned.as_ref().unwrap();
+    let (_, stack) = write_frames(t, &out_dir, every, progress)?;
+    if every > 1 {
+        fit.notes.push(format!("the trail analysis uses every {every}th frame of the fixed view, so the stars move at least about 0.5 px between the frames it compares"));
+    }
     progress("mount: analysing the fixed view", 0.6);
     let mut oo = o.clone();
     oo.kind = Some(crate::pipeline::Kind::Fisheye);
+    // the fixed view has the lens of the footage: the trail fit keeps its rule and fits its centre and scale
+    oo.lens = Some(oo.lens.unwrap_or(mo.lens));
     oo.frames = None;
     oo.mirrored = false;
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip").to_string();
@@ -1078,10 +1108,16 @@ impl FromMount {
         let n = if dot(t.axis, pole) >= 0.0 { t.axis } else { scale(t.axis, -1.0) };
         let (px, py) = (a.pole_px.0, a.pole_px.1);
         let mut v = vec!["Mount axis from the ground against the pole from the trails of the fixed view".to_string()];
+        v.push(format!(
+            "  angle between the mount axis and the pole of the trails, each in its own lens fit (camera axes shared): {:.3}°",
+            angle(n, pole).to_degrees()
+        ));
         if let Some(Cam::Fisheye(f)) = t.turned.as_ref().map(|x| x.cam) {
-            let (x, y, _) = f.pix(n);
-            v.push(format!("  mount axis at pixel ({x:.1}, {y:.1}); pole of the trails at pixel ({px:.1}, {py:.1}); {:.1} px apart", (x - px).hypot(y - py)));
-            v.push(format!("  angle between them through the conversion lens: {:.3}°", angle(n, f.ray(px, py)).to_degrees()));
+            let (x, y, th) = f.pix(n);
+            let inside = |x: f64, y: f64| x >= 0.0 && y >= 0.0 && x < a.w as f64 && y < a.h as f64;
+            if th < f.model.max_theta() && inside(x, y) && inside(px, py) {
+                v.push(format!("  mount axis at pixel ({x:.1}, {y:.1}); pole of the trails at pixel ({px:.1}, {py:.1}); {:.1} px apart", (x - px).hypot(y - py)));
+            }
         }
         v
     }
@@ -1140,14 +1176,15 @@ pub fn shots(input: &Path, out: &Path, o: &Opts, mo: &MountOpts, min_frames: usi
             if row.motion.starts_with("tracked") {
                 progress(&format!("shots: converting shot {}", si + 1), 0.4 + 0.6 * si as f32 / list.len() as f32);
                 match convert(&frames, &tr, a, b, mo, vec![(a, b)], &|_, _| {}) {
-                    Ok(mut fit) => {
+                    Ok(fit) => {
                         let name = format!("{stem}_shot{:03}", si + 1);
                         let dir = tmp_dir("shot");
                         let guard = Arc::new(TempDir(dir.clone()));
-                        let t = fit.turned.as_mut().unwrap();
-                        let (_, stack) = write_frames(t, &dir, &|_, _| {})?;
+                        let every = analysis_every(&fit);
+                        let (_, stack) = write_frames(fit.turned.as_ref().unwrap(), &dir, every, &|_, _| {})?;
                         let mut oo = o.clone();
                         oo.kind = Some(crate::pipeline::Kind::Fisheye);
+                        oo.lens = Some(mo.lens);
                         let an = crate::pipeline::analyze(&dir, &oo, &|_, _| {}).map(|mut x| {
                             x.stem = format!("{name}_fixed_view");
                             x.tmp = Some(guard.clone());
@@ -1237,7 +1274,8 @@ pub fn cli(a: &[String]) -> Option<Result<(), String>> {
         "mount-test" => Some((|| {
             let out = PathBuf::from(a.get(1).ok_or("mount-test OUTDIR [--no-video]")?);
             let videos = !a.iter().any(|x| x == "--no-video");
-            let lines = crate::mount_synth::run_all(&out, videos)?;
+            let only = a.iter().position(|x| x == "--case").and_then(|i| a.get(i + 1)).cloned();
+            let lines = crate::mount_synth::run_all(&out, videos, only.as_deref())?;
             std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
             std::fs::write(out.join("mount_test.txt"), lines.join("\n") + "\n").map_err(|e| e.to_string())?;
             println!("{}", lines.join("\n"));

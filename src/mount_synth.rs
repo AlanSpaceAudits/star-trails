@@ -267,7 +267,7 @@ pub fn run_case(name: &str, o: &SynthOpts, out: &Path, videos: bool, fit_fov: bo
 }
 
 /// The four synthetic cases: rectilinear and equisolid, latitude 35 N and 30 S.
-pub fn run_all(out: &Path, videos: bool) -> Result<Vec<String>, String> {
+pub fn run_all(out: &Path, videos: bool, only: Option<&str>) -> Result<Vec<String>, String> {
     let mut v = vec![];
     for (name, o, fit) in [
         ("rect_35N", SynthOpts::rectilinear(35.0, false), true),
@@ -275,6 +275,9 @@ pub fn run_all(out: &Path, videos: bool) -> Result<Vec<String>, String> {
         ("fisheye_35N", SynthOpts::fisheye(35.0, false), false),
         ("fisheye_30S", SynthOpts::fisheye(-30.0, false), false),
     ] {
+        if only.is_some_and(|c| c != name) {
+            continue;
+        }
         let l = run_case(name, &o, out, videos, fit)?;
         for x in &l {
             eprintln!("{x}");

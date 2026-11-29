@@ -52,7 +52,7 @@ Usage:
 
   star-trails shots VIDEO --out DIR [--width 960] [--min-frames 60] [--fps 29.97] [--lens L] [--fov DEG] [--no-video]
               cuts a compilation into shots, says how the camera moved in each, and converts the tracked ones.
-  star-trails mount-test OUTDIR [--no-video]
+  star-trails mount-test OUTDIR [--no-video] [--case rect_35N|rect_30S|fisheye_35N|fisheye_30S]
               synthetic footage (rectilinear and equisolid, 35 N and 30 S) through both conversions.";
 
 fn parse_pair(s: &str, sep: char, what: &str) -> Result<(f64, f64), String> {
