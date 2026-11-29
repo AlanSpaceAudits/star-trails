@@ -167,15 +167,20 @@ fn control_skies_must_behave() {
         real: vec![gr(5, 0.3, 0.9), gr(30, 0.5, 0.9), gr(90, 1.5, 0.8)],
         fixed: vec![gr(5, 0.001, 1.0), gr(30, 0.004, 0.98), gr(90, 0.006, 0.93)],
         drift: vec![gr(5, 1.5, 1.0), gr(30, 9.0, 0.99), gr(90, drift90, found)],
+        unusable: None,
     };
     // as designed
-    assert!(control_check(&st(0.0003, 0.246), Some(&gaps(23.0, 0.6)), 2.0).is_empty());
+    let (a, b) = control_check(&st(0.0003, 0.246), Some(&gaps(23.0, 0.6)), 2.0);
+    assert!(a.is_empty() && b.is_empty());
     // the ASK070 1108 case: the drifting sky did not drift
-    let why = control_check(&st(0.0003, 0.6907), Some(&gaps(0.0, 1.0)), 1.27);
-    assert_eq!(why.len(), 2, "{why:?}");
-    assert!(why[0].contains("drifting-sky slope 0.6907") && why[1].contains("drifting sky misses by 0.00 px"));
+    let (sl, rot) = control_check(&st(0.0003, 0.6907), Some(&gaps(0.0, 1.0)), 1.27);
+    assert!(sl.len() == 1 && sl[0].contains("drifting-sky slope 0.6907"), "{sl:?}");
+    assert!(rot.len() == 1 && rot[0].contains("drifting sky misses by 0.00 px"), "{rot:?}");
+    // a narrow field: the slope controls behave, the drifting stars of the rotation test leave the frame
+    let (sl, rot) = control_check(&st(0.0, 0.2408), Some(&gaps(0.11, 0.29)), 1.0);
+    assert!(sl.is_empty() && !rot.is_empty(), "{sl:?} {rot:?}");
     // a fixed sky that moves
-    assert!(!control_check(&st(0.05, 0.25), Some(&gaps(23.0, 0.6)), 2.0).is_empty());
+    assert!(!control_check(&st(0.05, 0.25), Some(&gaps(23.0, 0.6)), 2.0).0.is_empty());
 }
 
 #[test]

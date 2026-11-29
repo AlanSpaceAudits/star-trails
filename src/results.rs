@@ -616,10 +616,13 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
             blocks: vec![
                 Block::Table(head, vec![row("footage", Src::Measured, &gt.real), row("fixed sky", Src::Fixed, &gt.fixed), row("drifting sky", Src::Drift, &gt.drift)], None),
                 Block::Sentence(vec![t(format!(
-                    "Miss: the median distance between the predicted and the found position ({px_unit}). Found: the share of stars with a star within {} px of the prediction.",
+                    "Miss: the median distance between the predicted and the found position ({px_unit}). Found: the share of stars with a star within {} px of the prediction. The control stars are those whose whole track stays inside the frame.",
                     num(gt.radius_px, 0)
                 ))]),
-            ],
+            ]
+            .into_iter()
+            .chain(gt.unusable.as_ref().map(|u| Block::Sentence(vec![d(format!("Note: {u}. The verdict rests on the slope test."))])))
+            .collect(),
             details: vec![Block::Table(
                 vec!["".into(), "gap".into(), "pairs".into(), "p75".into()],
                 [("footage", Src::Measured, &gt.real), ("fixed sky", Src::Fixed, &gt.fixed), ("drifting sky", Src::Drift, &gt.drift)]
@@ -750,6 +753,29 @@ pub fn sections(a: &Analysis) -> Vec<Section> {
     out
 }
 
+/// The mirror check's report, shown at the top; it changes nothing. (line, true when the pattern says "mirrored")
+pub fn mirror_line(a: &Analysis) -> Option<(String, bool)> {
+    let mc = a.mirror_check.as_ref()?;
+    let n = mc.scores.iter().map(|x| x.2).max().unwrap_or(0);
+    let pole = match mc.south {
+        Some(true) => "south pole",
+        Some(false) => "north pole",
+        None => "pole not known",
+    };
+    let after = if mc.flipped_by_user { " after the flip set with 'mirrored'" } else { "" };
+    let note = " Mirroring cannot be seen in the star motion alone; this check compares the pattern of the bright stars with a catalogue and only reports.";
+    Some(if !mc.clear {
+        (format!("Mirror check: the star pattern did not give a clear answer, so a mirrored file could not be checked.{note}"), false)
+    } else if mc.mirrored {
+        (
+            format!("Mirror check: the star pattern says this footage is mirrored left to right{after} ({pole}, mirrored; {n} stars matched). The analysis below uses the footage as given. Turn on 'mirrored' (--mirrored) to flip it.{note}"),
+            true,
+        )
+    } else {
+        (format!("Mirror check: the star pattern says this footage is not mirrored{after} ({pole}; {n} stars matched).{note}"), false)
+    })
+}
+
 /// The line at the top of the results: what the numbers are derived from.
 pub fn badge(a: &Analysis) -> (String, Src) {
     if a.mode == "with_checks" {
@@ -785,7 +811,7 @@ pub fn verdict(a: &Analysis) -> Spans {
     } else if let Some(wn) = &a.lat.warning {
         o.extend([t(" "), d(wn.clone())]);
     }
-    if let Some(gt) = &a.gaps {
+    if let Some(gt) = a.gaps.as_ref().filter(|g| g.unusable.is_none()) {
         if let (Some(gap), Some(Some(rr)), Some(Some(dd))) = (gt.gaps.last(), gt.real.last(), gt.drift.last()) {
             o.extend([t(format!(" Over {gap} frames one rotation misses by ")), m(format!("{} px", num(rr.median_px, 2))), t("; the drifting sky misses by "), (format!("{} px", num(dd.median_px, 2)), Src::Drift), t(".")]);
         }
@@ -806,6 +832,9 @@ pub fn text(a: &Analysis, color: bool, details: bool) -> String {
     let line = |sp: &Spans| sp.iter().map(paint).collect::<String>();
     let mut o = String::new();
     o += &format!("{}\n\n", paint(&badge(a)));
+    if let Some((l, _)) = mirror_line(a) {
+        o += &format!("{}\n\n", bold(&l));
+    }
     if color {
         o += &LEGEND.iter().map(|(l, s)| paint(&(format!("■ {l}"), *s))).collect::<Vec<_>>().join("   ");
         o += "\n\n";
@@ -879,7 +908,11 @@ pub fn html(a: &Analysis) -> String {
         }
     };
     let b = badge(a);
-    let mut o = format!("<div class=\"results\"><p class=\"badge {}\">{}</p><p class=\"legend\">", b.1.class(), esc(&b.0));
+    let mut o = format!("<div class=\"results\"><p class=\"badge {}\">{}</p>", b.1.class(), esc(&b.0));
+    if let Some((l, _)) = mirror_line(a) {
+        o += &format!("<p class=\"badge warn\">{}</p>", esc(&l));
+    }
+    o += "<p class=\"legend\">";
     o += &LEGEND.iter().map(|(l, s)| format!(r#"<span class="{}">■</span> {}"#, s.class(), esc(l))).collect::<Vec<_>>().join(" &nbsp; ");
     o += r#" &nbsp; <code class="formula-key">formula</code></p>"#;
     for (i, s) in sections(a).iter().enumerate() {

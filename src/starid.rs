@@ -240,6 +240,8 @@ pub struct Input<'a> {
     pub epoch: f64,
     /// UTC of the reference frame (seconds since 1970), when known: planets are then left out.
     pub utc: Option<f64>,
+    /// Only decide mirrored or not and which pole (the mirror check): no lens fit per rule.
+    pub decide_only: bool,
 }
 
 /// Clusters of heads turned back to the reference frame.
@@ -1435,7 +1437,7 @@ pub fn identify(inp: &Input) -> Option<StarId> {
         axis_ra = Some(ra.to_degrees());
         axis_dec = Some(dec.to_degrees());
         pole_axis = Some(angle(mat_v(&f.att.rot, q), [0.0, 0.0, 1.0]).to_degrees());
-        if let Proj::Radial(fc) = f.proj {
+        if let (Proj::Radial(fc), false) = (f.proj, inp.decide_only) {
             // each lens rule from up to 200 matched stars spread over the list; the misses over all of them
             let n = f.pairs.len();
             let sub: Vec<(usize, usize)> = (0..n.min(200)).map(|i| f.pairs[i * n / n.min(200)]).collect();
@@ -1777,8 +1779,21 @@ mod tests {
             factor: 1.0,
             epoch: 2026.0,
             utc: None,
+            decide_only: false,
         };
         (heads, inp)
+    }
+
+    #[test]
+    fn mirror_check_decides_from_the_star_pattern() {
+        // the vote alone: mirrored or not, which pole, for both poles
+        for (south, mirrored) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, mut inp) = synth(south, mirrored, Lens::Equisolid, false);
+            inp.decide_only = true;
+            let r = identify(&inp).expect("stars found");
+            assert!(r.clear && r.mirrored == mirrored && r.south == south, "south {south} mirrored {mirrored}: {}", r.verdict);
+            assert!(r.lens.is_empty());
+        }
     }
 
     #[test]

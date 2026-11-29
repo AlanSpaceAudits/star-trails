@@ -1030,7 +1030,9 @@ pub struct GapResult {
 
 /// Rotation test over a frame gap: each head is turned by the fitted rate x gap, matched to the nearest head of the
 /// frame `gap` later within `radius`, and the matched pairs are fitted again with one rotation.
-pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: usize, radius: f64) -> Option<GapResult> {
+/// `frame`: (w, h) of the detection grid; a head whose predicted place lies outside it is not tried (the star left
+/// the frame), so a narrow field does not count leaving stars as misses.
+pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: usize, radius: f64, frame: Option<(f64, f64)>) -> Option<GapResult> {
     let (cam, s, ..) = m.unpack(q);
     let na = q.len() - 1;
     let a = rate * gap as f64 * q[na].signum();
@@ -1042,8 +1044,9 @@ pub fn gap_test(heads: &[Vec<(f64, f64)>], m: Model, q: &[f64], rate: f64, gap: 
         if h0.len() < 5 || h1.len() < 5 {
             continue;
         }
+        let inside = |p: &(f64, f64)| frame.is_none_or(|(w, h)| p.0 >= radius && p.1 >= radius && p.0 < w - radius && p.1 < h - radius);
+        let (h0, pr): (Vec<(f64, f64)>, Vec<(f64, f64)>) = h0.iter().map(|&(x, y)| ((x, y), turn(&cam, s, a, x, y))).filter(|(_, p)| inside(p)).unzip();
         tried += h0.len();
-        let pr: Vec<(f64, f64)> = h0.iter().map(|&(x, y)| turn(&cam, s, a, x, y)).collect();
         for (h, j) in h0.iter().zip(nearest(h1, &pr, radius)) {
             if let Some(j) = j {
                 p.push([h.0, h.1, h1[j].0, h1[j].1]);
@@ -1330,7 +1333,7 @@ mod tests {
         let om = a5 / 5.0 * crate::camera::dot(ncp, sky.pole).signum();
         let heads = crate::slope::track_heads(&Cam::Fisheye(cam), &sky, om, 231, 0.0);
         for g in gaps {
-            let r = gap_test(&heads, Model::Fisheye(Lens::Equisolid), &q, a5.abs() / 5.0, g, 40.0 * h as f64 / 2048.0).unwrap();
+            let r = gap_test(&heads, Model::Fisheye(Lens::Equisolid), &q, a5.abs() / 5.0, g, 40.0 * h as f64 / 2048.0, None).unwrap();
             assert!(r.median_px < 0.05 && r.matched > 0.9, "gap {g}: {r:?}");
         }
     }

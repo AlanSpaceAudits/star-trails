@@ -15,7 +15,7 @@ Usage:
   star-trails gui [INPUT]           open the window (INPUT is loaded)
   star-trails analyze INPUT [--kind fisheye|equirect|photo] [--lat DEG] [--out DIR] [--size WxH] [--step N]
                             [--lens auto|equidistant|equisolid|stereographic|orthographic] [--dec-top DEG]
-                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--pole north|south] [--batch] [--sphere-video] [--altaz-map] [--lens-from RESULTS.json]
+                            [--mask X,Y,W,H]... [--frames A..B] [--center-from circle|fit] [--interval SECONDS] [--height M] [--fov DEG] [--center X,Y] [--credit TEXT] [--details] [--video] [--video-size WxH] [--mirrored] [--no-mirror-check] [--pole north|south] [--batch] [--sphere-video] [--altaz-map] [--lens-from RESULTS.json]
                             [--footage-only | --with-checks [--ocr] [--lensfun DIR] [--allsky-table CSV] [--camera NAME]
                              [--lens-name NAME] [--focal MM] [--lens-from-db] [--interval-from-metadata] [--identify]]
 
@@ -40,6 +40,8 @@ Usage:
   --mirrored: the footage is mirrored left to right; flip every frame first.
   --sphere-video: also write NAME_sky_sphere.mp4: the trail stack painted on a sphere about the observer, a slow
      look-around from the inside (20 s), then the sphere from the outside (4 s), with the axis and the circles.
+  --no-mirror-check: skip the mirror check. By default the pattern of the bright stars is compared with a catalogue
+     and the results say whether the footage looks mirrored; it changes nothing (set --mirrored to flip).
   --lon DEG, --time UTC: with --with-checks --identify, the site longitude (east positive) and the UTC time of the
      first frame (YYYY-MM-DDTHH:MM:SS; the interval from --interval or the files): with --lat they give the camera tilt
      and yaw in the horizon frame from the catalog stars. Frame times and a site in the files are used when present.
@@ -113,6 +115,8 @@ fn cli(a: &[String]) -> Result<(), String> {
                     from_mount = true;
                 } else if x == "--mirrored" {
                     o.mirrored = true;
+                } else if x == "--no-mirror-check" {
+                    o.mirror_check = false;
                 } else if x == "--with-checks" {
                     o.with_checks = true;
                 } else if x == "--footage-only" {
@@ -296,6 +300,11 @@ fn cli(a: &[String]) -> Result<(), String> {
             };
             use std::io::IsTerminal;
             print!("{}", star_trails::results::text(&r, std::io::stdout().is_terminal(), details));
+            if let Some((_, true)) = star_trails::results::mirror_line(&r) {
+                if !o.mirrored {
+                    eprintln!("Mirror check: to flip the frames, run again with --mirrored");
+                }
+            }
             if let Some(w) = r.starid.as_ref().and_then(|sid| star_trails::starid::mirror_warning(&r, sid)) {
                 eprintln!("Warning: {w}");
             }
