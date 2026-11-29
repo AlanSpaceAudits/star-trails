@@ -106,7 +106,7 @@ pub fn ends(cam: &Cam, sky: &Sky, w: usize, h: usize, field_known: bool, lat_deg
     let vis = mk(sky.pole, sky.south);
     let far = mk(scale(sky.pole, -1.0), sky.south.map(|s| !s));
     let (active, off_reason) = match cam {
-        Cam::Fisheye(f) if matches!(f.model, Lens::Rectilinear | Lens::Brown { .. }) || f.fov_deg(w.min(h)) < 120.0 => (false, None),
+        Cam::Fisheye(f) if matches!(f.model, Lens::Rectilinear | Lens::Brown { .. }) || f.fov_deg(w.min(h)).abs() < 120.0 => (false, None),
         Cam::Fisheye(_) if far.outside_deg > NEAR_DEG => (false, None),
         Cam::Fisheye(_) if !field_known => (false, Some("the lens field is not measured (no image circle, no --fov), so the place of the far end is not known".to_string())),
         Cam::Fisheye(_) => (true, None),
