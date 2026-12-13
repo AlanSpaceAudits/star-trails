@@ -240,19 +240,49 @@ pub fn circles_pano(img: &mut image::RgbImage, sky: &Sky) {
     }
 }
 
-/// Circles of fixed declination in the declination layout: straight rows.
+/// Declination as an astronomer writes it, for a layout row: the layout counts from the visible pole (-90),
+/// so a northern visible pole gives +90 at the pole row and a southern one -90. Unknown sense: the size only.
+pub fn real_dec_label(sky: &Sky, d: f64) -> String {
+    let v = match sky.south { Some(false) => -d, Some(true) => d, None => d.abs() };
+    if v.abs() < 1e-9 { "0°".into() } else if sky.south.is_some() { format!("{v:+.0}°") } else { format!("{v:.0}°") }
+}
+
+/// Circles of fixed declination in the declination layout: straight rows, each labelled with its declination;
+/// the celestial equator (0) is drawn wider and the visible pole row is labelled at the bottom edge.
 pub fn circles_cel(img: &mut image::RgbImage, sky: &Sky) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let lw = line_w(w);
+    let s = ((w as f64 / 900.0).round() as u32).max(2);
     for d in sky.circle_decs() {
         let y = sky.cel_row(d, h).max(lw / 2.0);
-        polyline(img, w, h, 3, &[Some((0.0, y)), Some((w as f64 - 1.0, y))], &AMBER, lw, f64::INFINITY);
+        let wid = if d.abs() < 1e-9 { 2.5 * lw } else { lw };
+        polyline(img, w, h, 3, &[Some((0.0, y)), Some((w as f64 - 1.0, y))], &AMBER, wid, f64::INFINITY);
+        let ty = if y < 8.0 * s as f64 { y + 3.0 } else { y - 6.0 * s as f64 };
+        crate::rings::label(img, 6.0, ty, &real_dec_label(sky, d), s, AMBER);
     }
+    crate::rings::label(img, 6.0, h as f64 - 7.0 * s as f64, &real_dec_label(sky, -90.0), s, AMBER);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_dec_labels_follow_the_visible_pole() {
+        let cam = Cam::Equirect(Equirect { w: 2000, h: 1000 });
+        let alt = 40f64.to_radians();
+        let mut sky = Sky::new(&cam, crate::camera::scale([alt.cos(), 0.0, alt.sin()], -1.0), Some(0.01), None, None, std::f64::consts::PI);
+        sky.south = Some(false);
+        assert_eq!(real_dec_label(&sky, -90.0), "+90°");
+        assert_eq!(real_dec_label(&sky, -40.0), "+40°");
+        assert_eq!(real_dec_label(&sky, 0.0), "0°");
+        assert_eq!(real_dec_label(&sky, 20.0), "-20°");
+        sky.south = Some(true);
+        assert_eq!(real_dec_label(&sky, -90.0), "-90°");
+        assert_eq!(real_dec_label(&sky, 20.0), "+20°");
+        sky.south = None;
+        assert_eq!(real_dec_label(&sky, -50.0), "50°");
+    }
 
     #[test]
     fn layout_convention_pole_bottom_zenith_at_latitude() {

@@ -537,3 +537,152 @@ pub fn fit_panorama(gray: &[u8], w: usize, h: usize, masks: &[[f64; 4]]) -> Resu
     Ok((fits, best, rows))
 }
 
+
+#[cfg(test)]
+mod hemisphere_split {
+    use super::*;
+    use crate::camera::{angle, rotate};
+
+    fn miss_deg(r: &[f64]) -> f64 {
+        let v: Vec<f64> = r.iter().map(|s| s.clamp(-1.0, 1.0).asin().abs().to_degrees()).collect();
+        percentile(&v, 50.0)
+    }
+
+    /// One stacked photo with trails on both sides of the celestial equator: the pole fitted (lens held) from the
+    /// streaks of each side alone and from all of them; the angle between the two one-side axes; the median miss of
+    /// each side under the common axis, under its own axis, under the drifting sky (0.25 deg of declination per degree
+    /// of hour angle away from the equator) and under axes 5 and 20 deg off. Layouts: one axis, and the far side's
+    /// circles about an axis 5 and 20 deg off drawn in the one-axis layout.
+    /// STAR_TRAILS_INPUT=<photo> STAR_TRAILS_SPLIT=<dir> [STAR_TRAILS_NAME=stem] cargo test --release --lib hemisphere_split -- --ignored
+    #[test]
+    #[ignore]
+    fn hemisphere_split() {
+        let input = std::path::PathBuf::from(std::env::var("STAR_TRAILS_INPUT").expect("set STAR_TRAILS_INPUT"));
+        let dir = std::path::PathBuf::from(std::env::var("STAR_TRAILS_SPLIT").expect("set STAR_TRAILS_SPLIT"));
+        let name = std::env::var("STAR_TRAILS_NAME").unwrap_or_else(|_| "photo".into());
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = crate::pipeline::analyze(&input, &crate::pipeline::Opts::default(), &|_, _| {}).unwrap();
+        let p = a.photo.as_ref().expect("a photo");
+        let (cam, sky, sc) = (&p.cam, &a.sky, p.s);
+        let dec_of = |x: f64, y: f64| sky.hour_dec(cam.ray(x, y)).1;
+        let side = |far: bool| -> Vec<(f64, f64, f64)> { p.pts.iter().copied().filter(|q| (dec_of(q.0, q.1) > 0.0) == far).collect() };
+        let fit_side = |pts: &[(f64, f64, f64)]| -> V3 {
+            let r = lm::solve_opts(|q: &[f64]| residuals(pts, cam, q), &[p.u, p.w], OPTS);
+            axis(r.x[0], r.x[1])
+        };
+        let uw = |s: V3| [s[2].clamp(-1.0, 1.0).acos(), s[1].atan2(s[0])];
+        let miss_axis = |pts: &[(f64, f64, f64)], s: V3| miss_deg(&residuals(pts, cam, &uw(s)));
+        let wrap = match cam { Cam::Equirect(e) => e.w as f64, _ => 0.0 };
+        // drifting sky: d(dec)/d(h) = 0.25 sign(dec) sign(h), the control rule of slope.rs
+        let miss_drift = |pts: &[(f64, f64, f64)]| -> f64 {
+            let r: Vec<f64> = pts
+                .iter()
+                .map(|&(x, y, m)| {
+                    let (h, d) = sky.hour_dec(cam.ray(x, y));
+                    let e = 1e-3;
+                    let v2 = sky.cel_v(h + e, d + crate::slope::DRIFT * d.signum() * h.signum() * e);
+                    let (x2, y2) = cam.pixel(v2);
+                    let mut dx = x2 - x;
+                    if wrap > 0.0 {
+                        dx = (dx + wrap / 2.0).rem_euclid(wrap) - wrap / 2.0;
+                    }
+                    (m - (y2 - y).atan2(dx)).sin()
+                })
+                .collect();
+            miss_deg(&r)
+        };
+        let line_angle = |a: V3, b: V3| angle(a, b).min(PI - angle(a, b)).to_degrees();
+        let (near, far) = (side(false), side(true));
+        let (s_near, s_far) = (fit_side(&near), fit_side(&far));
+        let off = |d: f64| rotate(sky.pole, sky.e2, d.to_radians());
+        let decs = |pts: &[(f64, f64, f64)]| -> (f64, f64) {
+            let v: Vec<f64> = pts.iter().map(|q| dec_of(q.0, q.1).to_degrees()).collect();
+            (percentile(&v, 2.0), percentile(&v, 98.0))
+        };
+        // resampled spread of the angle between the two one-side axes (points drawn with replacement, fixed seed)
+        let mut rng = crate::slope::NpRng::new(7);
+        let mut draw = |v: &[(f64, f64, f64)]| -> Vec<(f64, f64, f64)> { (0..v.len()).map(|_| v[((rng.uniform(0.0, 1.0) * v.len() as f64) as usize).min(v.len() - 1)]).collect() };
+        let draws: Vec<(Vec<(f64, f64, f64)>, Vec<(f64, f64, f64)>)> = (0..30).map(|_| (draw(&near), draw(&far))).collect();
+        let boot: Vec<f64> = draws.par_iter().map(|(a, b)| line_angle(fit_side(a), fit_side(b))).collect();
+        let bm = boot.iter().sum::<f64>() / boot.len() as f64;
+        let bsd = (boot.iter().map(|x| (x - bm).powi(2)).sum::<f64>() / (boot.len() - 1) as f64).sqrt();
+        // the same split with the lens scale and centre fitted from all the streaks (as the app does with no image circle)
+        let free = if let Cam::Fisheye(f) = *cam {
+            let hs = a.w.min(a.h) as f64 / 2.0;
+            let cam_at = |q: &[f64]| Cam::Fisheye(Fisheye { k: f.k * q[2].clamp(-3.0, 3.0).exp(), cx: f.cx + q[3].clamp(-0.5, 0.5) * hs, cy: f.cy + q[4].clamp(-0.5, 0.5) * hs, ..f });
+            let r = lm::solve_opts(|q: &[f64]| residuals(&p.pts, &cam_at(q), &q[..2]), &[p.u, p.w, 0.0, 0.0, 0.0], OPTS);
+            let c2 = cam_at(&r.x);
+            let one = |pts: &[(f64, f64, f64)]| -> V3 {
+                let rr = lm::solve_opts(|q: &[f64]| residuals(pts, &c2, q), &[r.x[0], r.x[1]], OPTS);
+                axis(rr.x[0], rr.x[1])
+            };
+            let sc2 = axis(r.x[0], r.x[1]);
+            let (n2, f2) = (one(&near), one(&far));
+            let m = |pts: &[(f64, f64, f64)], s: V3| miss_deg(&residuals(pts, &c2, &uw(s)));
+            let bt: Vec<f64> = draws.par_iter().map(|(x, y)| line_angle(one(x), one(y))).collect();
+            let btm = bt.iter().sum::<f64>() / bt.len() as f64;
+            let btsd = (bt.iter().map(|x| (x - btm).powi(2)).sum::<f64>() / (bt.len() - 1) as f64).sqrt();
+            let Cam::Fisheye(g) = c2 else { unreachable!() };
+            serde_json::json!({"scale_ratio": g.k / f.k, "centre_shift_px": [g.cx - f.cx, g.cy - f.cy], "fit_median_deg": miss_deg(&residuals(&p.pts, &c2, &r.x[..2])),
+                "angle_near_far_deg": line_angle(n2, f2), "angle_near_far_boot_sd_deg": btsd, "angle_common_vs_held_deg": line_angle(sc2, sc),
+                "miss_near": {"common": m(&near, sc2), "own": m(&near, n2)}, "miss_far": {"common": m(&far, sc2), "own": m(&far, f2)}})
+        } else {
+            serde_json::Value::Null
+        };
+        let j = serde_json::json!({
+            "lens_free": free,
+            "angle_near_far_boot_mean_deg": bm, "angle_near_far_boot_sd_deg": bsd,
+            "points": p.pts.len(), "lens": p.lens_from, "fit_median_deg": p.median_deg,
+            "common_axis": sc, "near_axis": s_near, "far_axis": s_far,
+            "near_points": near.len(), "far_points": far.len(), "near_dec_range": decs(&near), "far_dec_range": decs(&far),
+            "angle_near_far_deg": line_angle(s_near, s_far), "angle_near_common_deg": line_angle(s_near, sc), "angle_far_common_deg": line_angle(s_far, sc),
+            "near_end_to_far_end_deg": angle(s_near, scale(s_far, -1.0)).max(angle(s_near, s_far)).to_degrees(),
+            "miss_near": {"common": miss_axis(&near, sc), "own": miss_axis(&near, s_near), "drift": miss_drift(&near), "off5": miss_axis(&near, off(5.0)), "off20": miss_axis(&near, off(20.0))},
+            "miss_far": {"common": miss_axis(&far, sc), "own": miss_axis(&far, s_far), "drift": miss_drift(&far), "off5": miss_axis(&far, off(5.0)), "off20": miss_axis(&far, off(20.0))},
+            "sky_dec_top": sky.dec_top, "sky_south": sky.south,
+        });
+        std::fs::write(dir.join(format!("{name}_split.json")), serde_json::to_string_pretty(&j).unwrap()).unwrap();
+        // layouts: the one axis; the far side's circles about an axis `d` deg off, drawn in the one-axis layout
+        let mut base = a.cel.clone();
+        let (lw, lh) = (base.width() as usize, base.height() as usize);
+        for k in -8..=8 {
+            let d = 10.0 * k as f64;
+            if d > sky.dec_top {
+                break;
+            }
+            let y = sky.cel_row(d, lh).max(1.0);
+            let wid = if k == 0 { 4.0 } else { 2.0 };
+            crate::imgproc::polyline(&mut base, lw, lh, 3, &[Some((0.0, y)), Some((lw as f64 - 1.0, y))], &[255, 184, 28], wid, f64::INFINITY);
+        }
+        base.save(dir.join(format!("{name}_layout_one_axis.png"))).unwrap();
+        let base = &base;
+        let (iw, ih) = (a.w as f64, a.h as f64);
+        for d in [5.0, 20.0] {
+            let mut img = base.clone();
+            let s2 = off(d);
+            let e1 = rotate(sky.e1, sky.e2, d.to_radians());
+            for k in 1..9 {
+                let dec2 = (10.0 * k as f64).to_radians();
+                if dec2.to_degrees() > sky.dec_top {
+                    break;
+                }
+                let pts: Vec<Option<(f64, f64)>> = (0..1441)
+                    .map(|i| {
+                        let h2 = -PI + TAU_ * i as f64 / 1440.0;
+                        let pp = dec2 + PI / 2.0;
+                        let v = add(scale(s2, pp.cos()), scale(add(scale(e1, h2.cos()), scale(sky.e2, h2.sin())), pp.sin()));
+                        let (x, y) = cam.pixel(v);
+                        let seen = cam.pix(v, sky.lim).is_some() && x >= 0.0 && y >= 0.0 && x < iw && y < ih;
+                        seen.then(|| {
+                            let (h, dd) = sky.hour_dec(v);
+                            ((h + PI) / TAU_ * lw as f64 - 0.5, sky.cel_row(dd.to_degrees(), lh))
+                        })
+                    })
+                    .collect();
+                crate::imgproc::polyline(&mut img, lw, lh, 3, &pts, &[255, 70, 70], (lw as f64 / 800.0).max(2.0), lw as f64 / 8.0);
+            }
+            img.save(dir.join(format!("{name}_layout_offset{}.png", d as i32))).unwrap();
+        }
+    }
+    const TAU_: f64 = 2.0 * PI;
+}
